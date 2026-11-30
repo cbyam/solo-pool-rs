@@ -239,38 +239,6 @@ pub fn build_job(
     })
 }
 
-/// The template with every transaction taken out: the block reward only.
-///
-/// The template policy in enforce mode mines this at a new tip whose template
-/// still holds a declined transaction, so miners leave the old tip at once
-/// instead of waiting for a clean template (see `mining::enforce`).
-///
-/// - The coinbase value drops by the fees of the removed transactions, with a
-///   checked subtraction: claiming one sat too much gets the block rejected
-///   with `bad-cb-amount`. What is left is the subsidy, taken from the node
-///   rather than recomputed, so no network's halving schedule is involved.
-/// - The witness commitment goes. It commits to the removed transactions, and
-///   a block carrying a commitment that does not match is invalid, while a
-///   block with no witness data needs none.
-pub fn coinbase_only(gbt: &GbtResult) -> Result<GbtResult, PoolError> {
-    let fees = gbt
-        .transactions
-        .iter()
-        .try_fold(0u64, |sum, t| sum.checked_add(t.fee))
-        .ok_or_else(|| PoolError::Other(anyhow::anyhow!("template fees overflow")))?;
-    let coinbase_value = gbt.coinbase_value.checked_sub(fees).ok_or_else(|| {
-        PoolError::Other(anyhow::anyhow!(
-            "template fees ({fees} sats) exceed its coinbase value ({} sats)",
-            gbt.coinbase_value
-        ))
-    })?;
-    let mut out = gbt.clone();
-    out.transactions.clear();
-    out.coinbase_value = coinbase_value;
-    out.default_witness_commitment = None;
-    Ok(out)
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Coinbase construction
 // ─────────────────────────────────────────────────────────────────────────────
@@ -678,7 +646,6 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitcoin::consensus::deserialize;
 
     /// BIP173 test-vector P2WPKH address; only needs to parse into a script.
     const ADDR: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -708,44 +675,6 @@ mod tests {
             default_witness_commitment: None,
             rules: vec![],
         }
-    }
-
-    #[test]
-    fn coinbase_only_keeps_the_subsidy_and_drops_fees_and_commitment() {
-        let a = "11".repeat(32);
-        let b = "22".repeat(32);
-        let mut gbt = gbt_with_txids(&[&a, &b]);
-        gbt.transactions[0].fee = 1_000;
-        gbt.transactions[1].fee = 2_345;
-        gbt.coinbase_value = 312_500_000 + 3_345;
-        gbt.default_witness_commitment = Some(format!("6a24aa21a9ed{}", "33".repeat(32)));
-
-        let bare = coinbase_only(&gbt).unwrap();
-        assert!(bare.transactions.is_empty());
-        assert_eq!(bare.coinbase_value, 312_500_000, "subsidy only");
-        assert_eq!(bare.default_witness_commitment, None);
-        assert_eq!(bare.prev_hash, gbt.prev_hash);
-        assert_eq!(bare.height, gbt.height);
-        assert_eq!(bare.bits, gbt.bits);
-
-        // The job pays the subsidy, has no commitment output and an empty
-        // merkle branch.
-        let job = build_job(&bare, ADDR, "tag", 4, 4).unwrap();
-        assert_eq!(job.coinbase_value, 312_500_000);
-        assert!(job.transactions.is_empty());
-        assert!(job.merkle_branch.is_empty());
-        let cb: Transaction = deserialize(&job.coinbase_template).unwrap();
-        assert_eq!(cb.output.len(), 1, "reward output only");
-        assert_eq!(cb.output[0].value.to_sat(), 312_500_000);
-    }
-
-    #[test]
-    fn coinbase_only_refuses_fees_above_the_coinbase_value() {
-        let a = "11".repeat(32);
-        let mut gbt = gbt_with_txids(&[&a]);
-        gbt.coinbase_value = 100;
-        gbt.transactions[0].fee = 101;
-        assert!(coinbase_only(&gbt).is_err());
     }
 
     #[test]

@@ -277,7 +277,12 @@ pub(crate) fn check_datacarrier(
     for (i, txin) in tx.input.iter().enumerate() {
         let script = match spent_coin(spent, i) {
             Some(coin) => inputs::executed_script_exact(coin.script_pubkey.as_bytes(), txin),
-            None => inputs::executed_script_by_shape(txin),
+            // A guessed script that does not parse was guessed wrongly: in
+            // doubt, count no data rather than decline the transaction.
+            None => match inputs::executed_script_by_shape(txin) {
+                guessed if script::is_well_formed(&guessed) => guessed,
+                _ => std::borrow::Cow::Borrowed(&[][..]),
+            },
         };
         let stack = inputs::witness_stack(txin);
         let (s, n) = datacarrier_bytes(&script, 0, Some(&stack));

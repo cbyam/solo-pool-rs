@@ -191,6 +191,29 @@ pub(crate) fn opnet_witness_bytes(stack: &[&[u8]]) -> usize {
     }
 }
 
+/// Whether `script` parses: every push complete and every `OP_ENDIF`
+/// matched. A script an input really executes always does (the input would
+/// be invalid otherwise), so a malformed one means the script was guessed
+/// wrongly.
+pub(crate) fn is_well_formed(script: &[u8]) -> bool {
+    let mut depth = 0u32;
+    let mut pc = 0usize;
+    while pc < script.len() {
+        let Some(op) = get_op(script, &mut pc) else {
+            return false;
+        };
+        match op.opcode {
+            OP_IF | OP_NOTIF => depth += 1,
+            OP_ENDIF => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Roots' `ScriptDatacarrierBytes`: `(standard, nonstandard)` data-carrier
 /// bytes in one script. OP_RETURN outputs are standard; data embedded in an
 /// executed script (an `OP_FALSE OP_IF ... OP_ENDIF` envelope, a push followed

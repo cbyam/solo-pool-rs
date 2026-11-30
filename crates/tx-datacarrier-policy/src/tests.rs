@@ -573,6 +573,29 @@ fn ordinary_spends_pass_by_shape() {
     }
 }
 
+/// Without the spent coin a script that does not parse can only be a wrong
+/// guess, so it counts as no data and the transaction passes. With the coin
+/// the verdict stays Knots': the executed script is known, and malformed.
+#[test]
+fn malformed_guessed_script_counts_as_no_data() {
+    let p2wsh = cat(&[&[OP_0, 0x20], &[0x44; 32]]);
+    for (name, last) in [
+        ("truncated push", vec![0x02, 0xaa]),
+        ("unmatched OP_ENDIF", vec![0x68 /* OP_ENDIF */]),
+    ] {
+        let t = tx(
+            vec![input(vec![], vec![vec![0x99; 10], last])],
+            vec![out(50_000, p2wpkh())],
+        );
+        assert_eq!(check(&t, &Rules::default(), None), Ok(()), "{name}");
+        assert_eq!(
+            check(&t, &Rules::default(), Some(&[out(60_000, p2wsh.clone())])),
+            Err(Rule::DatacarrierNonStandard),
+            "{name}, exact"
+        );
+    }
+}
+
 #[test]
 fn exact_mode_agrees_on_ordinary_spends() {
     let t = tx(
