@@ -58,19 +58,7 @@ fn bitcoin_cli_bin() -> String {
 /// as it is in CI, a failed probe panics rather than skipping, so a broken
 /// install cannot turn the job green by skipping everything.
 fn have_binaries() -> bool {
-    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let ok = *PROBED.get_or_init(|| {
-        let probe = |b: &str| {
-            Command::new(b)
-                .arg("-version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        };
-        probe(&bitcoind_bin()) && probe(&bitcoin_cli_bin())
-    });
+    let ok = node_version().is_some();
     if !ok && std::env::var_os("BITCOIND").is_some() {
         panic!(
             "$BITCOIND is set but `{} -version` or `{} -version` failed",
@@ -79,6 +67,28 @@ fn have_binaries() -> bool {
         );
     }
     ok
+}
+
+/// `bitcoind -version` output, or `None` if either binary fails to run.
+/// Probed once per test process, for the reason given on `have_binaries`.
+fn node_version() -> Option<&'static str> {
+    static PROBED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PROBED
+        .get_or_init(|| {
+            let probe = |b: &str| {
+                Command::new(b)
+                    .arg("-version")
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            };
+            let version = probe(&bitcoind_bin())?;
+            probe(&bitcoin_cli_bin())?;
+            Some(version)
+        })
+        .as_deref()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -863,12 +873,10 @@ fn knots_permissive_args() -> Vec<String> {
     vec!["-datacarriersize=1000".into(), "-rejectparasites=0".into()]
 }
 
+/// Uses the cached probe: a second `-version` run in parallel with others
+/// races on Knots' `settings.json` and can read as "not Knots".
 fn node_is_knots() -> bool {
-    Command::new(bitcoind_bin())
-        .arg("-version")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("Knots"))
-        .unwrap_or(false)
+    node_version().is_some_and(|v| v.contains("Knots"))
 }
 
 fn cli_json(node: &Regtest, args: &[&str]) -> serde_json::Value {
