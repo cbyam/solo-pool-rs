@@ -86,8 +86,10 @@ policy off removes it at the next start.
 **Some rules catch real payments.** These Knots defaults decline a few
 payment types along with the data they target:
 
-- bare multisig and bare pay-to-pubkey outputs (old payment forms, now mostly
-  used for Stamps);
+- bare multisig and bare pay-to-pubkey outputs, older payment forms that
+  some people still use (Stamps also uses bare multisig to carry data).
+  Only creating these outputs is declined: spending coins you already hold
+  in them is not affected;
 - witnesses over 1,650 bytes, which a spend from a large multisig can
   exceed;
 - more than one OP_RETURN output;
