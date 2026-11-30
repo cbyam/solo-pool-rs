@@ -168,9 +168,11 @@ poll_interval_ms = 1000
 #              blocks are exactly what they are with "off".
 #   "enforce"  declined transactions get a large negative fee delta on the
 #              node (prioritisetransaction), so its templates leave them out
-#              and fill the space with others. A template that still holds
-#              one is not mined: the pool keeps the current job, or mines
-#              coinbase-only at a new tip, until a clean template arrives.
+#              and fill the space with others. When in doubt the pool
+#              includes: a template that still holds one keeps the current
+#              job at the same tip, but at a new tip it is mined as it is
+#              until a clean template arrives. Raising a limit and
+#              restarting releases the deltas the new rules no longer need.
 #              Needs [zmq] poll_fallback = true; set [zmq] rawtx_endpoint
 #              too. On Knots or Roots set blockprioritysize=0 on the node, or
 #              the pool detects that the deltas are ignored and stops

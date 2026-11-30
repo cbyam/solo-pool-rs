@@ -1042,7 +1042,19 @@ impl Sv1Miner {
     }
 }
 
-fn set_policy_config(cfg_path: &Path, mode: &str, zmq_block: u16, zmq_rawtx: Option<u16>) {
+/// Longer than the pool's refetch after a dirty template (6.5 s), so a job
+/// read after this wait comes from a template fetched after the deltas.
+const REFETCH_WAIT: Duration = Duration::from_secs(7);
+
+/// Rewrite the `[zmq]` and `[template_policy]` sections. `rules`: extra
+/// `[template_policy]` lines, one per line.
+fn set_policy_config(
+    cfg_path: &Path,
+    mode: &str,
+    zmq_block: u16,
+    zmq_rawtx: Option<u16>,
+    rules: &str,
+) {
     let cfg = std::fs::read_to_string(cfg_path).unwrap();
     let start = cfg.find("[zmq]").unwrap();
     let end = start + cfg[start..].find("\n\n").unwrap();
@@ -1058,7 +1070,7 @@ fn set_policy_config(cfg_path: &Path, mode: &str, zmq_block: u16, zmq_rawtx: Opt
         cfg.truncate(i);
     }
     cfg.push_str(&format!(
-        "[template_policy]\nmode = \"{mode}\"\nreject_tokens = true\n"
+        "[template_policy]\nmode = \"{mode}\"\nreject_tokens = true\n{rules}"
     ));
     std::fs::write(cfg_path, cfg).unwrap();
 }
@@ -1096,7 +1108,7 @@ fn enforce_mode_keeps_declined_transactions_out_of_mined_blocks() {
         cfg_path,
         ..
     } = harness_with("enforce", "", &node_args);
-    set_policy_config(&cfg_path, "enforce", zmq_block, Some(zmq_rawtx));
+    set_policy_config(&cfg_path, "enforce", zmq_block, Some(zmq_rawtx), "");
 
     let addr = node.cli(&["getnewaddress"]).unwrap();
     node.cli(&["generatetoaddress", "120", &addr]).unwrap();
@@ -1196,10 +1208,11 @@ fn enforce_mode_keeps_declined_transactions_out_of_mined_blocks() {
     // ── A block mined through the pool ────────────────────────────────────────
     let height = node.cli(&["getblockcount"]).unwrap();
     let mut miner = Sv1Miner::connect(stratum_port);
-    // At boot the first template held the declined transactions, so the
-    // pool mined coinbase-only until a clean one arrived: wait for a job
-    // with transactions in it, then take the freshest.
+    // At boot the first template may still have held the declined
+    // transactions (mined as it was, since there was no job yet): take the
+    // freshest job, built after the deltas.
     let job = miner.next_job(|j, _| !j.merkle_branch.is_empty());
+    std::thread::sleep(REFETCH_WAIT);
     let job = refresh_job(&mut miner.reader, job);
     assert!(
         !job.merkle_branch.is_empty(),
@@ -1230,12 +1243,14 @@ fn enforce_mode_keeps_declined_transactions_out_of_mined_blocks() {
     eprintln!("✅ the pool's block: {} txs, none declined", mined.len());
     drop(miner);
 
-    // ── Coinbase-only at a new tip whose template is dirty ────────────────────
+    // ── A new tip whose template is dirty: mined as it is ────────────────────
     // Without rawtx a declined transaction is first seen in a template. Send
     // one and at once move the tip with an empty block from the node, so the
-    // new tip's template holds it before any sweep can deprioritise it.
+    // new tip's template holds it before any sweep can deprioritise it. The
+    // pool must not leave miners without work or strip the payments: it
+    // mines the template as it is, declined transaction included.
     pool.stop_gracefully(Duration::from_secs(10));
-    set_policy_config(&cfg_path, "enforce", zmq_block, None);
+    set_policy_config(&cfg_path, "enforce", zmq_block, None, "");
     let mut pool = Pool::start(&cfg_path, stratum_port);
     assert!(
         wait_for(Duration::from_secs(30), || pool_log(&cfg_path)
@@ -1243,51 +1258,98 @@ fn enforce_mode_keeps_declined_transactions_out_of_mined_blocks() {
         "enforce mode did not become active"
     );
     let mut miner = Sv1Miner::connect(stratum_port);
-    let mut coinbase_only = false;
+    let dirty_logged = || {
+        pool_log(&cfg_path)
+            .matches("new tip's template still holds declined transactions")
+            .count()
+    };
+    let mut leaked = None;
     for attempt in 1..=3 {
+        let logged_before = dirty_logged();
         let data = format!("{attempt:02x}").repeat(250);
-        send_outputs(&node, &format!(r#"[{{"data":"{data}"}}]"#), 0);
-        let tip_before = node.cli(&["getbestblockhash"]).unwrap();
+        let (dirty, _) = send_outputs(&node, &format!(r#"[{{"data":"{data}"}}]"#), 0);
+        let payment = send_outputs(&node, &format!(r#"[{{"{addr}":0.01}}]"#), 0).0;
         node.cli(&["generateblock", &addr, "[]"]).unwrap();
-        let mut internal = hex::decode(&tip_before).unwrap();
-        internal.reverse();
         let new_tip = node.cli(&["getbestblockhash"]).unwrap();
         let mut new_internal = hex::decode(&new_tip).unwrap();
         new_internal.reverse();
         let job = miner.next_job(|j, clean| clean && j.prev_internal[..] == new_internal[..]);
-        if !job.merkle_branch.is_empty() {
+        if dirty_logged() == logged_before {
             eprintln!("attempt {attempt}: the new tip's template was already clean; retrying");
             continue;
         }
-        let height = node.cli(&["getblockcount"]).unwrap();
         assert!(
-            miner.mine(&job),
-            "pool did not accept the coinbase-only block"
+            !job.merkle_branch.is_empty(),
+            "the dirty new tip's job has no transactions"
         );
+        let height = node.cli(&["getblockcount"]).unwrap();
+        assert!(miner.mine(&job), "pool did not accept the block");
         assert!(
             wait_for(Duration::from_secs(10), || node
                 .cli(&["getblockcount"])
                 .unwrap()
                 != height),
-            "node did not accept the coinbase-only block"
+            "node did not accept the block mined from a dirty template"
         );
         let hash = node.cli(&["getbestblockhash"]).unwrap();
         let block = cli_json(&node, &["getblock", &hash, "1"]);
-        assert_eq!(block["nTx"], 1, "a coinbase-only block: {block}");
-        coinbase_only = true;
+        let mined: Vec<&str> = block["tx"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap())
+            .collect();
+        assert!(
+            mined.contains(&payment.as_str()),
+            "the payment is missing: {block}"
+        );
+        leaked = Some(mined.contains(&dirty.as_str()));
         break;
     }
+    let Some(leaked) = leaked else {
+        panic!(
+            "never saw a dirty template at a new tip; log:\n{}",
+            pool_log(&cfg_path)
+        );
+    };
+    eprintln!(
+        "✅ dirty new tip: mined as it is with its payments, block accepted \
+         (declined transaction included: {leaked})"
+    );
+    drop(miner);
+
+    // ── Rules loosened: deltas on transactions they now accept are released ──
+    // The 300-byte OP_RETURN from the rawtx step still sits in the mempool
+    // with its delta; the Runes transaction too. With a 1,000-byte cap the
+    // first passes and must lose its delta at start; Runes stays declined.
     assert!(
-        coinbase_only,
-        "never saw a coinbase-only job; log:\n{}",
+        pool_deltas(&node).contains(&late),
+        "late lost its delta early"
+    );
+    pool.stop_gracefully(Duration::from_secs(10));
+    set_policy_config(
+        &cfg_path,
+        "enforce",
+        zmq_block,
+        None,
+        "datacarrier_size = 1000\n",
+    );
+    let mut pool = Pool::start(&cfg_path, stratum_port);
+    assert!(
+        wait_for(Duration::from_secs(30), || !pool_deltas(&node)
+            .contains(&late)),
+        "the delta on a transaction the loosened rules accept was kept; log:\n{}",
         pool_log(&cfg_path)
     );
-    eprintln!("✅ coinbase-only job at a dirty new tip, block accepted by the node");
-    drop(miner);
+    assert!(
+        pool_deltas(&node).contains(&runes),
+        "the Runes transaction lost its delta"
+    );
+    eprintln!("✅ rules loosened: deltas on now-accepted transactions released");
 
     // ── Policy off: the deltas are cancelled at start ─────────────────────────
     pool.stop_gracefully(Duration::from_secs(10));
-    set_policy_config(&cfg_path, "off", zmq_block, None);
+    set_policy_config(&cfg_path, "off", zmq_block, None, "");
     let pool = Pool::start(&cfg_path, stratum_port);
     assert!(
         wait_for(Duration::from_secs(20), || pool_deltas(&node).is_empty()),
@@ -1334,7 +1396,7 @@ fn enforce_mode_stops_on_a_node_that_ignores_the_deltas() {
         cfg_path,
         ..
     } = harness_with("enforce-ignored", "", &node_args);
-    set_policy_config(&cfg_path, "enforce", zmq_block, Some(zmq_rawtx));
+    set_policy_config(&cfg_path, "enforce", zmq_block, Some(zmq_rawtx), "");
 
     let addr = node.cli(&["getnewaddress"]).unwrap();
     node.cli(&["generatetoaddress", "120", &addr]).unwrap();

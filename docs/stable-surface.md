@@ -460,7 +460,7 @@ A feature can ship before it is promised. While it is experimental:
 | Feature | Since | Surface |
 |---|---|---|
 | Template policy, observe mode | unreleased | The `[template_policy]` config section; the `pool_template_declined_*` metrics; the `template_policy` object in `/stats` |
-| Template policy, enforce mode | unreleased | `mode = "enforce"`; `[zmq] rawtx_endpoint`; the `pool_template_deltas_*`, `pool_template_delta_ignored_total`, `pool_template_held_total`, `pool_template_coinbase_only_jobs_total` and `pool_template_policy_refused` metrics; the `enforce` object inside `template_policy` in `/stats`; the fee delta value the pool sets on the node |
+| Template policy, enforce mode | unreleased | `mode = "enforce"`; `[zmq] rawtx_endpoint`; the `pool_template_deltas_*`, `pool_template_delta_ignored_total`, `pool_template_held_total`, `pool_template_dirty_tip_jobs_total` and `pool_template_policy_refused` metrics; the `enforce` object inside `template_policy` in `/stats`; the fee delta value the pool sets on the node |
 
 `[template_policy]` is described in `docs/design/template-policy.md`.
 Observe mode records what the rules would decline and leaves templates

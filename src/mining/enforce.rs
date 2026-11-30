@@ -26,7 +26,15 @@
 //!   ignoring it (a Knots or Roots priority area, gotcha 1 in the design).
 //!   When that persists, enforce mode stops: the deltas are cancelled and the
 //!   pool mines the node's template as it is, with a warning on the
-//!   dashboard, rather than mining coinbase-only for good.
+//!   dashboard.
+//! - Releases a delta when a fresh classification finds the transaction no
+//!   longer declined (the rules were loosened between runs).
+//!
+//! When in doubt the pool includes. A transaction that cannot be fetched or
+//! decoded gets no delta, and at a new tip a template that still holds a
+//! declined transaction is mined as it is rather than replaced with an empty
+//! block: a declined transaction slipping into a block is acceptable,
+//! keeping payments out is not.
 //!
 //! The engine never waits on this module's RPC calls: they run on an
 //! `RpcClient` of their own, on this module's task.
@@ -134,9 +142,14 @@ fn priority_for(knots: bool, fee_delta: i64) -> f64 {
 /// transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Do not mine it: keep the current job, or mine coinbase-only at a new
-    /// tip, and fetch again after `REFETCH_AFTER`.
+    /// Unchanged tip: do not mine it. Keep the current job and fetch again
+    /// after `REFETCH_AFTER`.
     Hold,
+    /// New tip (or no job yet): mine it as it is, so miners move to the new
+    /// tip with every payment in the template, and fetch again after
+    /// `REFETCH_AFTER` for a clean one. The declined transactions in it may
+    /// be mined.
+    MineAndRefetch,
     /// Enforce mode has stopped; mine the node's template as it is.
     Mine,
 }
@@ -175,8 +188,9 @@ pub struct EnforceSnapshot {
     pub delta_ignored_total: u64,
     /// Templates not mined because they held a declined transaction.
     pub templates_held_total: u64,
-    /// Coinbase-only jobs sent at a new tip whose template was held.
-    pub coinbase_only_jobs_total: u64,
+    /// Jobs sent at a new tip from a template that still held declined
+    /// transactions: those transactions could be in a block the pool mines.
+    pub dirty_tip_jobs_total: u64,
     /// `deltas_active` split by the rule each transaction broke, largest
     /// first. Deltas adopted from the node after a restart have no recorded
     /// rule and count under "adopted".
@@ -207,6 +221,9 @@ struct State {
     seen: HashSet<Txid>,
     /// Declined transactions waiting for their delta.
     pending: HashSet<Txid>,
+    /// Deprioritised transactions the rules no longer decline, waiting for
+    /// their delta to be cancelled.
+    release: HashSet<Txid>,
     /// The rule each declined transaction broke, for the dashboard. Pruned
     /// with `seen`.
     rule_of: HashMap<Txid, &'static str>,
@@ -220,7 +237,7 @@ struct State {
     deltas_cancelled_total: u64,
     delta_ignored_total: u64,
     templates_held_total: u64,
-    coinbase_only_jobs_total: u64,
+    dirty_tip_jobs_total: u64,
 }
 
 pub struct Enforcer {
@@ -273,7 +290,7 @@ impl Enforcer {
             deltas_cancelled_total: s.deltas_cancelled_total,
             delta_ignored_total: s.delta_ignored_total,
             templates_held_total: s.templates_held_total,
-            coinbase_only_jobs_total: s.coinbase_only_jobs_total,
+            dirty_tip_jobs_total: s.dirty_tip_jobs_total,
             kept_out_by_rule: kept_out_by_rule(&s),
         }
     }
@@ -289,28 +306,22 @@ impl Enforcer {
         s.suspects.clear();
     }
 
-    /// The engine sent a coinbase-only job.
-    pub fn note_coinbase_only(&self) {
-        self.state.lock().coinbase_only_jobs_total += 1;
-        metrics::template_coinbase_only_job();
-    }
-
     /// A template fetched at `fetched_at` holds the declined transactions
     /// `roots` (the rule breakers; descendants need no delta of their own).
     /// Queues a delta for each that has none, marks the ones whose delta is
     /// older than the cache window for a check against the node, and says
-    /// what to do with the template.
+    /// what to do with the template. `new_tip`: the template builds on a
+    /// different block than the current job (or there is no job yet).
     pub fn on_dirty_template(
         &self,
         roots: &[(Txid, &'static str)],
         fetched_at: Instant,
+        new_tip: bool,
     ) -> Verdict {
         let mut s = self.state.lock();
         if matches!(s.status, Some(Status::Refused(_))) {
             return Verdict::Mine;
         }
-        s.templates_held_total += 1;
-        metrics::template_held_back();
         for (txid, rule) in roots {
             s.seen.insert(*txid);
             s.rule_of.entry(*txid).or_insert(rule);
@@ -328,7 +339,15 @@ impl Enforcer {
                 }
             }
         }
-        Verdict::Hold
+        if new_tip {
+            s.dirty_tip_jobs_total += 1;
+            metrics::template_dirty_tip_job();
+            Verdict::MineAndRefetch
+        } else {
+            s.templates_held_total += 1;
+            metrics::template_held_back();
+            Verdict::Hold
+        }
     }
 
     /// Start the policy task. `rawtx` carries raw transactions from the
@@ -593,12 +612,77 @@ impl Enforcer {
         if !s.seen.insert(txid) {
             return;
         }
-        if let Err(rule) = check(&tx, &self.rules, None) {
-            s.rule_of.insert(txid, rule.reason());
-            if !s.deprioritised.contains_key(&txid) {
-                s.pending.insert(txid);
+        self.record(&mut s, txid, &tx);
+    }
+
+    /// Record a fresh classification of `tx`. A declined transaction without
+    /// a delta is queued for one; a deprioritised transaction the rules no
+    /// longer decline is queued for release. Returns whether a delta was
+    /// queued.
+    fn record(&self, s: &mut State, txid: Txid, tx: &Transaction) -> bool {
+        match check(tx, &self.rules, None) {
+            Err(rule) => {
+                s.rule_of.insert(txid, rule.reason());
+                s.release.remove(&txid);
+                if s.deprioritised.contains_key(&txid) {
+                    false
+                } else {
+                    s.pending.insert(txid)
+                }
+            }
+            Ok(()) => {
+                s.rule_of.remove(&txid);
+                s.pending.remove(&txid);
+                if s.deprioritised.contains_key(&txid) {
+                    s.release.insert(txid);
+                }
+                false
             }
         }
+    }
+
+    /// Cancel the deltas queued for release. A transaction the node no
+    /// longer lists needs nothing; a failed call keeps the rest queued.
+    fn release_deltas(&self) -> anyhow::Result<()> {
+        let (knots, queued) = {
+            let s = self.state.lock();
+            if s.release.is_empty() {
+                return Ok(());
+            }
+            (s.knots, s.release.clone())
+        };
+        let entries = self.rpc.prioritised_transactions()?;
+        let held: HashMap<Txid, i64> = entries
+            .iter()
+            .filter(|e| is_pool_delta(e.fee_delta))
+            .filter_map(|e| Some((Txid::from_str(&e.txid).ok()?, e.fee_delta)))
+            .collect();
+        let mut released = 0u64;
+        for txid in queued {
+            if let Some(&fee_delta) = held.get(&txid) {
+                self.rpc.prioritise_transaction(
+                    &txid.to_string(),
+                    priority_for(knots, -fee_delta),
+                    -fee_delta,
+                )?;
+                released += 1;
+            }
+            let mut s = self.state.lock();
+            s.release.remove(&txid);
+            s.deprioritised.remove(&txid);
+        }
+        let mut s = self.state.lock();
+        s.deltas_cancelled_total += released;
+        metrics::template_deltas_cancelled(released);
+        metrics::template_deltas_active(s.deprioritised.len() as u64);
+        if released > 0 {
+            info!(
+                released,
+                "Template policy (enforce): cancelled deltas on transactions the rules \
+                 no longer decline"
+            );
+        }
+        Ok(())
     }
 
     /// Set deltas for the pending transactions, in batches, outside the hold
@@ -704,6 +788,7 @@ impl Enforcer {
                 .unwrap_or(0);
             self.flush().await;
         }
+        self.blocking(|e| e.release_deltas()).await;
         if total > 0 {
             info!(
                 classified = total,
@@ -726,12 +811,8 @@ impl Enforcer {
             let mut s = self.state.lock();
             s.seen.insert(*txid);
             if let Some(tx) = tx {
-                if let Err(rule) = check(&tx, &self.rules, None) {
-                    s.rule_of.insert(*txid, rule.reason());
-                    if !s.deprioritised.contains_key(txid) {
-                        s.pending.insert(*txid);
-                        declined += 1;
-                    }
+                if self.record(&mut s, *txid, &tx) {
+                    declined += 1;
                 }
             }
         }
@@ -748,6 +829,7 @@ impl Enforcer {
             let mut s = me.state.lock();
             s.deprioritised.clear();
             s.pending.clear();
+            s.release.clear();
             s.rule_of.clear();
             s.deltas_cancelled_total += cancelled;
             metrics::template_deltas_cancelled(cancelled);
@@ -901,13 +983,34 @@ mod tests {
         let e = enforcer();
         let now = Instant::now();
         assert_eq!(
-            e.on_dirty_template(&[(txid(1), "tokens-runes"), (txid(2), "datacarrier")], now),
+            e.on_dirty_template(
+                &[(txid(1), "tokens-runes"), (txid(2), "datacarrier")],
+                now,
+                false
+            ),
             Verdict::Hold
         );
         let s = e.state.lock();
         assert_eq!(s.pending.len(), 2);
         assert!(s.suspects.is_empty(), "no delta yet, nothing to suspect");
         assert_eq!(s.templates_held_total, 1);
+        assert_eq!(s.dirty_tip_jobs_total, 0);
+    }
+
+    /// At a new tip the dirty template is mined rather than held: miners
+    /// move on with every payment in it. Its declined transactions still get
+    /// their deltas, and the job is counted so a leak stays visible.
+    #[test]
+    fn a_dirty_template_at_a_new_tip_is_mined_and_counted() {
+        let e = enforcer();
+        assert_eq!(
+            e.on_dirty_template(&[(txid(1), "tokens-runes")], Instant::now(), true),
+            Verdict::MineAndRefetch
+        );
+        let s = e.state.lock();
+        assert_eq!(s.pending, HashSet::from([txid(1)]));
+        assert_eq!(s.templates_held_total, 0, "not held");
+        assert_eq!(s.dirty_tip_jobs_total, 1);
     }
 
     #[test]
@@ -925,6 +1028,7 @@ mod tests {
         e.on_dirty_template(
             &[(txid(1), "tokens-runes"), (txid(2), "datacarrier")],
             fetched,
+            false,
         );
         let s = e.state.lock();
         assert_eq!(s.suspects, HashSet::from([txid(1)]));
@@ -937,7 +1041,7 @@ mod tests {
         e.state.lock().status = Some(Status::Refused("test".into()));
         assert!(!e.active());
         assert_eq!(
-            e.on_dirty_template(&[(txid(1), "tokens-runes")], Instant::now()),
+            e.on_dirty_template(&[(txid(1), "tokens-runes")], Instant::now(), false),
             Verdict::Mine
         );
         assert!(e.state.lock().pending.is_empty());
@@ -1063,5 +1167,78 @@ mod tests {
         let s = e.state.lock();
         assert!(s.deprioritised.contains_key(&txid(1)));
         assert!(!s.seen.contains(&txid(1)), "left for the sweep");
+    }
+
+    /// A one-input transaction paying `script_pubkey`.
+    fn tx_paying(script_pubkey: bitcoin::ScriptBuf) -> Transaction {
+        use bitcoin::{
+            absolute::LockTime, transaction::Version, Amount, OutPoint, ScriptBuf, Sequence, TxIn,
+            TxOut, Witness,
+        };
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(txid(9), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::from_slice(&[vec![0x30; 71], vec![0x02; 33]]),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey,
+            }],
+        }
+    }
+
+    /// Rules loosened between runs: an adopted delta on a transaction the
+    /// current rules accept is queued for release, one they still decline
+    /// keeps its delta and learns its rule.
+    #[test]
+    fn an_adopted_delta_the_rules_now_accept_is_released() {
+        use bitcoin::{script::PushBytesBuf, ScriptBuf, WPubkeyHash};
+        let e = enforcer();
+        let payment = tx_paying(ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array(
+            [7; 20],
+        )));
+        let data = tx_paying(ScriptBuf::new_op_return(
+            PushBytesBuf::try_from(vec![0xAB; 200]).unwrap(),
+        ));
+        let (p, d) = (payment.compute_txid(), data.compute_txid());
+        let entries: Vec<PrioritisedEntry> = [p, d]
+            .iter()
+            .map(|t| PrioritisedEntry {
+                txid: t.to_string(),
+                fee_delta: POOL_FEE_DELTA,
+                in_mempool: true,
+            })
+            .collect();
+        e.apply_node_record(&entries, true);
+
+        let mut s = e.state.lock();
+        assert!(!e.record(&mut s, p, &payment));
+        assert!(!e.record(&mut s, d, &data), "already deprioritised");
+        assert_eq!(s.release, HashSet::from([p]));
+        assert!(s.pending.is_empty());
+        assert_eq!(s.rule_of.get(&d), Some(&"datacarrier"));
+        assert!(!s.rule_of.contains_key(&p));
+    }
+
+    /// A transaction released and then declined again (a rule change cannot
+    /// do that within one run, but a stale queue must not cancel a delta the
+    /// rules want) leaves the release queue.
+    #[test]
+    fn a_declined_transaction_is_never_released() {
+        use bitcoin::{script::PushBytesBuf, ScriptBuf};
+        let e = enforcer();
+        let data = tx_paying(ScriptBuf::new_op_return(
+            PushBytesBuf::try_from(vec![0xAB; 200]).unwrap(),
+        ));
+        let d = data.compute_txid();
+        let mut s = e.state.lock();
+        s.deprioritised.insert(d, Instant::now());
+        s.release.insert(d);
+        e.record(&mut s, d, &data);
+        assert!(s.release.is_empty());
     }
 }

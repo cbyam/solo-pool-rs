@@ -1918,9 +1918,9 @@ function renderPolicy(d) {
     }
   }
   sinceEl.textContent = e.templates_held_total.toLocaleString() + ' held · '
-    + e.coinbase_only_jobs_total.toLocaleString() + ' coinbase\u2011only';
+    + e.dirty_tip_jobs_total.toLocaleString() + ' mined dirty';
   sinceEl.title = 'Since the pool started. Held: a template that still held a declined transaction was not mined (miners kept the previous job). '
-    + 'Coinbase-only: at a new tip, miners got an empty block until a clean template arrived.\n'
+    + 'Mined dirty: at a new tip, the template still held a declined transaction and was mined as it was, so miners kept working with every payment in it; that transaction could reach a block.\n'
     + 'Deltas set: ' + e.deltas_set_total.toLocaleString()
     + ' · cancelled (left the mempool unmined): ' + e.deltas_cancelled_total.toLocaleString()
     + ' · ignored by the node: ' + e.delta_ignored_total.toLocaleString();

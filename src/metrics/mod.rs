@@ -265,9 +265,10 @@ pub fn template_held_back() {
     counter!("pool_template_held_total").increment(1);
 }
 
-/// Coinbase-only jobs sent at a new tip whose template was held.
-pub fn template_coinbase_only_job() {
-    counter!("pool_template_coinbase_only_jobs_total").increment(1);
+/// Jobs sent at a new tip from a template that still held declined
+/// transactions.
+pub fn template_dirty_tip_job() {
+    counter!("pool_template_dirty_tip_jobs_total").increment(1);
 }
 
 /// 1 once enforce mode has stopped because the node ignores the deltas.
@@ -284,7 +285,7 @@ pub fn keep_enforce_series_alive() {
         "pool_template_deltas_cancelled_total",
         "pool_template_delta_ignored_total",
         "pool_template_held_total",
-        "pool_template_coinbase_only_jobs_total",
+        "pool_template_dirty_tip_jobs_total",
     ] {
         counter!(name).increment(0);
     }

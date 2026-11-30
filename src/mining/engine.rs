@@ -399,12 +399,13 @@ impl TemplateEngine {
     /// Fetch a fresh GBT and push it out to all connected sessions.
     ///
     /// In enforce mode a template that still holds a declined transaction is
-    /// not mined. At an unchanged tip the current job stays; at a new tip
-    /// (or with no job yet) miners get a coinbase-only job at once, so no one
-    /// keeps hashing the old tip. Either way the engine fetches again once
-    /// GBT's cache window has passed (`Refresh::RefetchIn`), and the job that
-    /// replaces a coinbase-only one goes out with clean = false: the
-    /// coinbase-only work stays valid on the same tip.
+    /// not mined at an unchanged tip: the current job stays. At a new tip (or
+    /// with no job yet) it is mined as it is, so miners move to the new tip
+    /// with every payment in it; a declined transaction slipping into a block
+    /// is acceptable, keeping payments out is not. Either way the engine
+    /// fetches again once GBT's cache window has passed
+    /// (`Refresh::RefetchIn`), and the job that replaces the dirty one goes
+    /// out with clean = false: the work on it stays valid on the same tip.
     async fn refresh(&self, clean_jobs: bool) -> Refresh {
         // Hard safety gate: never build a job unless the payout address
         // validates against the node's chain. A wrong-network address would
@@ -427,7 +428,6 @@ impl TemplateEngine {
             Ok(gbt) => {
                 // Enforce mode: classify before anything is built from it.
                 let mut outcome = Refresh::Done;
-                let mut gbt = gbt;
                 let mut classified: Option<Classified> = None;
                 if let (Some(enforcer), Some(observer)) = (&self.enforcer, &self.policy_observer) {
                     if enforcer.active() {
@@ -435,11 +435,8 @@ impl TemplateEngine {
                         if c.is_clean() {
                             enforcer.note_clean_template();
                             classified = Some(c);
-                        } else if enforcer.on_dirty_template(&c.roots(), fetched_at)
-                            == Verdict::Hold
-                        {
-                            outcome = Refresh::RefetchIn(REFETCH_AFTER);
-                            let tip_moved_now = tip_moved(
+                        } else {
+                            let new_tip = tip_moved(
                                 self.current_job
                                     .read()
                                     .await
@@ -447,44 +444,36 @@ impl TemplateEngine {
                                     .map(|j| j.prev_hash.as_str()),
                                 &template::stratum_prev_hash(&gbt.prev_hash).unwrap_or_default(),
                             );
-                            if !tip_moved_now {
-                                // The node answered: holding a template is not
-                                // a node problem, so the dashboard's template
-                                // age must not climb towards "Node stale".
-                                *self.last_template_ok.lock() = Some(Instant::now());
-                                *self.last_template_error.lock() = None;
-                                debug!(
-                                    height = gbt.height,
-                                    declined = c.declined.len(),
-                                    "Template policy (enforce): template holds declined \
-                                     transactions; keeping the current job"
-                                );
-                                return outcome;
-                            }
-                            match template::coinbase_only(&gbt) {
-                                Ok(bare) => {
+                            match enforcer.on_dirty_template(&c.roots(), fetched_at, new_tip) {
+                                Verdict::Hold => {
+                                    // The node answered: holding a template is
+                                    // not a node problem, so the dashboard's
+                                    // template age must not climb towards
+                                    // "Node stale".
+                                    *self.last_template_ok.lock() = Some(Instant::now());
+                                    *self.last_template_error.lock() = None;
+                                    debug!(
+                                        height = gbt.height,
+                                        declined = c.declined.len(),
+                                        "Template policy (enforce): template holds declined \
+                                         transactions; keeping the current job"
+                                    );
+                                    return Refresh::RefetchIn(REFETCH_AFTER);
+                                }
+                                Verdict::MineAndRefetch => {
                                     info!(
                                         height = gbt.height,
                                         declined = c.declined.len(),
-                                        "Template policy (enforce): new tip's template holds \
-                                         declined transactions; sending a coinbase-only job \
+                                        "Template policy (enforce): new tip's template still \
+                                         holds declined transactions; mining it as it is \
                                          until a clean template arrives"
                                     );
-                                    enforcer.note_coinbase_only();
-                                    gbt = bare;
-                                    classified = Some(Classified {
-                                        template: Default::default(),
-                                        declined: vec![],
-                                    });
+                                    outcome = Refresh::RefetchIn(REFETCH_AFTER);
+                                    classified = Some(c);
                                 }
-                                Err(e) => {
-                                    error!("Template policy (enforce): coinbase-only job: {e}");
-                                    self.note_template_failure(format!("coinbase-only job: {e}"));
-                                    return outcome;
-                                }
+                                Verdict::Mine => classified = Some(c),
                             }
                         }
-                        // Verdict::Mine: enforce mode stopped; mine as is.
                     }
                 }
 

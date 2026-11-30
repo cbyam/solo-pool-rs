@@ -486,8 +486,9 @@ The node's lock is one queue; the pool has two of its own:
   once and replaces it with the filtered template (`clean_jobs = false`)
   when the check passes, about 130 ms later. Miners are never left on the
   old tip while the check runs. In the first enforce release, which has no
-  rewrite (see Decided), the coinbase-only job instead stays until a refetch
-  after the 5-second cache window returns a clean template.
+  rewrite (see Decided), a dirty template at a new tip is mined as it is
+  until a refetch after the 5-second cache window returns a clean one (see
+  "When in doubt, include" under Decided).
 
 Propagation does not suffer. Peers rebuild a compact block from their own
 mempools. Core peers hold every transaction, including the ones the pool
@@ -799,14 +800,26 @@ bytes means spending a non-standard output).
 - **First enforce release without the template rewrite** (2026-11-15).
   Enforce ships first with deltas, the sweep, bookkeeping and the
   ignored-delta check, and no backstop rewrite. On a dirty template the pool
-  keeps the current job, or at a new tip sends a coinbase-only job, then
+  keeps the current job, or at a new tip mines the template as it is, then
   refetches after the 5-second cache window (gotcha 2). Once the
   ignored-delta signal persists (a stock Roots node, gotcha 1), it refuses
-  enforce rather than mining coinbase-only for good. The rewrite (dependant
+  enforce and mines the node's templates as they are. The rewrite (dependant
   removal, fee subtraction, a recomputed witness commitment) and the
   proposal check follow once that has run on prod. Until then the pool adds
   no consensus-critical code and copies the node's witness commitment as
   today.
+
+- **When in doubt, include** (2026-11-30). The policy keeps out
+  non-monetary transactions; it must never keep out a payment to do so. A
+  declined transaction slipping into a block is acceptable, a payment kept
+  out is not. So every uncertain path includes: a transaction that cannot
+  be fetched or decoded gets no delta; a script guessed without its spent
+  coin that does not parse counts as no data (an executed script always
+  parses, so it was guessed wrongly); a dirty template at a new tip is mined
+  as it is rather than replaced with a coinbase-only job, so miners always
+  have work with every payment in it and a payout; and a fresh
+  classification that no longer declines a deprioritised transaction (rules
+  loosened between runs) cancels its delta.
 
 - **Enforce on a node that ignores deltas** (2026-11-29). Stock Knots cannot
   be fixed by the priority delta (gotcha 1, correction), so on Knots or Roots
