@@ -5,6 +5,7 @@
 # Guides
 
 - [So you want to mine bitcoin](docs/so-you-want-to-mine.md)
+- [Template policy: what goes into your blocks](docs/template-policy.md)
 - [FAQ](docs/faq.md)
 
 # Reference
