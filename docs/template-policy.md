@@ -62,6 +62,12 @@ declined transactions in its projected blocks, and its block audit would
 call them censored when your block leaves them out. With tens of thousands
 of deltas active, such tools also use more memory.
 
+Your wallet's view of fees is unchanged. A wallet connected through electrs,
+such as Sparrow, gets mempool fees and the fee-rate chart from the real fees
+the transactions pay (electrs reads the node's base fee, not the
+delta-adjusted one; checked on electrs 0.10.9). That is also how the rest of
+the network sees them, so it is still the right guide to what to pay.
+
 **It touches relay at the edges.** The deltas change how your node treats
 these transactions in its own mempool, so while enforce mode is on your
 node filters a little at relay too:
