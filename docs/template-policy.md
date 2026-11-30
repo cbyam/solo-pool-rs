@@ -48,10 +48,10 @@ lower: when enforce mode started on the developer's pool with every rule at
 its strictest, the measured cost was about 6%. The block subsidy is the bulk of a block
 reward, and the subsidy is untouched.
 
-**It does not stop these transactions.** Your node still relays them, and
-other miners still mine them. The policy changes what your blocks carry,
-and nothing else. If you also want to stop relaying them, that is the node's
-job (Knots does it).
+**It does not stop these transactions.** Other miners still mine them, and
+your node still relays them in the normal case. The policy is aimed at
+what your blocks carry. If you want to stop relaying them as well, that is
+the node's job (Knots does it).
 
 **It reaches beyond the pool.** Enforce mode works by giving each declined
 transaction a large negative fee delta on your node
@@ -61,6 +61,21 @@ modified fees sees them too: a local mempool explorer keeps showing the
 declined transactions in its projected blocks, and its block audit would
 call them censored when your block leaves them out. With tens of thousands
 of deltas active, such tools also use more memory.
+
+**It touches relay at the edges.** The deltas change how your node treats
+these transactions in its own mempool, so while enforce mode is on your
+node filters a little at relay too:
+
+- When the mempool is full, your node evicts deprioritised transactions
+  (and anything spending them) first, and no longer relays them.
+- For up to a minute after one leaves the mempool, until the pool cancels
+  its delta, your node refuses a rebroadcast of it.
+- When another miner's block contains a transaction your node evicted, your
+  node fetches it from the peer before it can accept the block. That adds
+  one round trip before you see the new tip.
+
+The effect is small and mostly shows under mempool pressure. Turning the
+policy off removes it at the next start.
 
 **Some rules catch real payments.** These Knots defaults decline a few
 payment types along with the data they target:
