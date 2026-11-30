@@ -20,8 +20,30 @@ a new capability bumps the **minor** version, and everything else bumps the
   the dashboard's Network section. Templates, jobs and found
   blocks are unchanged, and the check runs after the job has been sent to
   miners. Off by default; with it off, nothing in `/stats` or `/metrics`
-  changes. `mode = "enforce"` is refused at boot: it is not in this version.
-  See `docs/design/template-policy.md`.
+  changes. See `docs/design/template-policy.md`.
+- Template policy, enforce mode (experimental). `mode = "enforce"` keeps the
+  transactions the rules decline out of the blocks the pool mines, on any
+  node. The pool gives each declined transaction a large negative fee delta
+  on the node (`prioritisetransaction`), so the node's own block builder
+  leaves it out and fills the space with other transactions; the coinbase
+  still pays the real fees. It finds declined transactions in templates, in
+  a mempool sweep, and in the node's ZMQ `rawtx` feed when the new optional
+  `[zmq] rawtx_endpoint` is set. A template that still holds one is not
+  mined: the pool keeps the current job, or sends a coinbase-only job at a
+  new tip, and fetches again after the node's template cache expires. If the
+  node ignores the deltas (Knots or Roots with `blockprioritysize` above 0),
+  the pool stops enforcing, cancels its deltas and says so on the dashboard
+  instead of mining coinbase-only for good. Deltas are node-global: anything
+  else building blocks from the same node gets the same filter. Turning the
+  policy off cancels the deltas at the next start. Requires
+  `[zmq] poll_fallback = true`. New metrics `pool_template_deltas_*`,
+  `pool_template_delta_ignored_total`, `pool_template_held_total`,
+  `pool_template_coinbase_only_jobs_total` and
+  `pool_template_policy_refused`, and an `enforce` object inside
+  `template_policy` in `/stats`. The dashboard's Template policy tile shows
+  the mode and node with a status light, how many transactions are kept
+  out and the rules they broke, whether the template being mined is clean,
+  and how many templates were held and coinbase-only jobs sent.
 - Dashboard top bar with the pool name and network badge, and a side menu
   with icons. On a desktop, the button above Overview collapses the menu to
   its icons, and the choice is remembered; on a phone the top-bar button

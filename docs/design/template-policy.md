@@ -1,10 +1,10 @@
 # Template policy
 
-**Status: observe mode built, enforce mode designed.** Phase 0 (the
-classifier crate and the mainnet audit) merged in #147 and phase 1 (observe
-mode) in #190, both on 2026-11-25. Observe mode is unreleased on `main` and
-ships as an experimental feature in 1.1. Phase 2 (enforce mode) is design
-only.
+**Status: observe and enforce modes built.** Phase 0 (the classifier crate
+and the mainnet audit) merged in #147 and phase 1 (observe mode) in #190,
+both on 2026-11-25. Phase 2 (enforce mode, the first release without the
+template rewrite; see Decided) followed with its regtest E2E test. Both
+modes are unreleased on `main` and ship as experimental features in 1.1.
 
 ## Goal
 
@@ -397,7 +397,16 @@ matrix, Roots included.
    `blockprioritysize=100000`, deprioritising changed nothing: the template kept
    all 15 unwanted transactions, and a block mined from it included all 12
    parents. Knots' `prioritisetransaction` also takes a priority delta; adding
-   `-1e17` closed the gap. Both Knots 29.3 and Roots turn the priority area on
+   `-1e17` closed most of the gap, not all of it. **Correction (2026-11-29):**
+   Knots' priority loop adds a transaction before it checks the priority
+   against the free threshold (the Core 0.12 `addPriorityTxs` order), so the
+   highest-priority deprioritised transaction reaches every template however
+   negative its priority. On Knots 29.3 regtest, with six deprioritised
+   OP_RETURN transactions and three Runes ones, each template held exactly
+   one, the smallest; with `blockprioritysize=0`, none. The 2026-10-16 run
+   missed it because ordinary low-priority transactions took that slot. The
+   enforce E2E test runs stock Knots and checks that the pool stops enforcing
+   and cancels its deltas. Both Knots 29.3 and Roots turn the priority area on
    by default (`blockprioritysize` 100,000 bytes), so a stock node of either
    has this hole; the deployed node avoids it only because its config sets
    `blockprioritysize=0`. Roots has no priority delta at all (the argument is a
@@ -417,7 +426,10 @@ matrix, Roots included.
 2. **GBT caches its template.** After a mempool change, Core reuses the cached
    template for up to 5 seconds unless the tip moves (`rpc/mining.cpp:863` in
    v31.1). A just-deprioritised transaction can appear during that window, which
-   is why the backstop filter is required.
+   is why the backstop filter is required. The node compares whole seconds
+   (`GetTime() - time_start > 5`), so a template built at 100.0 s can still be
+   served at 105.9 s: the pool refetches 6.5 s after a held template and
+   treats a delta as ignored only once it is older than 7 s.
 3. **The proposal check caught a real bug.** The demo's block builder padded
    the txid list for an odd-length merkle level in place, so the block's
    transaction count came out one too high. Proposal mode rejected it before
@@ -795,6 +807,19 @@ bytes means spending a non-standard output).
   proposal check follow once that has run on prod. Until then the pool adds
   no consensus-critical code and copies the node's witness commitment as
   today.
+
+- **Enforce on a node that ignores deltas** (2026-11-29). Stock Knots cannot
+  be fixed by the priority delta (gotcha 1, correction), so on Knots or Roots
+  with `blockprioritysize` above 0 enforce mode stops after three rounds of
+  confirmed ignored deltas, cancels them, and mines the node's templates as
+  they are, with the reason on the dashboard. A suspect is checked against
+  `getprioritisedtransactions` first, so a node restart that dropped the
+  deltas is re-deprioritised, not counted as ignored.
+- **`rawtx` is optional, the sweep is the fallback** (2026-11-29). Without
+  `[zmq] rawtx_endpoint` the sweep runs every 30 s instead of every 5 min.
+  The connected-block burst on `rawtx` is skipped because every transaction
+  in it was classified when it entered the mempool; one that never did gets a
+  delta that the next reconcile cancels.
 
 ## Open questions
 

@@ -237,6 +237,65 @@ pub fn template_policy_current(txs: u64, weight: u64, fees_sats: u64) {
     }
 }
 
+/// Template policy, enforce mode (experimental). Deltas the pool set on the
+/// node with `prioritisetransaction`.
+pub fn template_deltas_set(n: u64) {
+    counter!("pool_template_deltas_set_total").increment(n);
+}
+
+/// Pool deltas cancelled: their transaction left the mempool unmined, or
+/// enforce mode stopped.
+pub fn template_deltas_cancelled(n: u64) {
+    counter!("pool_template_deltas_cancelled_total").increment(n);
+}
+
+/// Pool deltas the node holds, as far as the pool knows.
+pub fn template_deltas_active(n: u64) {
+    gauge!("pool_template_deltas_active").set(n as f64);
+}
+
+/// Deprioritised transactions found in a template after GBT's cache window
+/// while the node still held their delta: the node is not honouring them.
+pub fn template_delta_ignored(n: u64) {
+    counter!("pool_template_delta_ignored_total").increment(n);
+}
+
+/// Templates not mined because they still held a declined transaction.
+pub fn template_held_back() {
+    counter!("pool_template_held_total").increment(1);
+}
+
+/// Coinbase-only jobs sent at a new tip whose template was held.
+pub fn template_coinbase_only_job() {
+    counter!("pool_template_coinbase_only_jobs_total").increment(1);
+}
+
+/// 1 once enforce mode has stopped because the node ignores the deltas.
+pub fn template_policy_refused(refused: bool) {
+    gauge!("pool_template_policy_refused").set(if refused { 1.0 } else { 0.0 });
+}
+
+/// Register the enforce-mode series at 0 and keep them past the exporter's
+/// idle timeout. Called by the enforcer on every reconcile, so the series
+/// exist only while enforce mode runs.
+pub fn keep_enforce_series_alive() {
+    for name in [
+        "pool_template_deltas_set_total",
+        "pool_template_deltas_cancelled_total",
+        "pool_template_delta_ignored_total",
+        "pool_template_held_total",
+        "pool_template_coinbase_only_jobs_total",
+    ] {
+        counter!(name).increment(0);
+    }
+    for name in [
+        "pool_template_deltas_active",
+        "pool_template_policy_refused",
+    ] {
+        gauge!(name).increment(0.0);
+    }
+}
+
 /// Touch every pool-wide series so the exporter's 24 h idle timeout, which
 /// exists to bound the `worker` label, never expires them. Without this,
 /// `pool_blocks_found_total` vanished a day after a block and came back at 0,

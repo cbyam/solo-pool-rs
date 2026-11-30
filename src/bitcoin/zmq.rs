@@ -129,6 +129,62 @@ pub async fn start(cfg: &ZmqConfig, rpc: Arc<crate::bitcoin::rpc::RpcClient>) ->
     rx
 }
 
+/// Subscribe to the node's ZMQ `rawtx` feed for the template policy in
+/// enforce mode. Each message body is one serialized transaction; it goes to
+/// the returned queue, and a full queue drops messages (the enforcer's
+/// mempool sweep picks up anything missed). Reconnects like the hashblock
+/// listener.
+pub fn start_rawtx(endpoint: String) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(crate::mining::enforce::RAWTX_QUEUE);
+    tokio::spawn(async move {
+        loop {
+            match run_rawtx_listener(&endpoint, &tx).await {
+                Ok(()) => return, // the receiver is gone
+                Err(e) => {
+                    warn!("ZMQ rawtx listener failed ({e}); reconnecting in {ZMQ_RECONNECT_SECS}s")
+                }
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(ZMQ_RECONNECT_SECS)).await;
+        }
+    });
+    rx
+}
+
+async fn run_rawtx_listener(
+    endpoint: &str,
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> anyhow::Result<()> {
+    let ctx = tmq::Context::new();
+    let mut sub = tmq::subscribe(&ctx)
+        .connect(endpoint)?
+        .subscribe(b"rawtx")?;
+    info!("ZMQ rawtx listener connected to {endpoint}");
+    let mut dropped: u64 = 0;
+    loop {
+        match sub.next().await {
+            Some(Ok(mut multipart)) => {
+                // [topic, body, sequence]
+                let _topic = multipart.pop_front();
+                let Some(body) = multipart.pop_front() else {
+                    continue;
+                };
+                match tx.try_send(body.to_vec()) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        dropped += 1;
+                        if dropped.is_power_of_two() {
+                            debug!(dropped, "ZMQ rawtx queue full; dropping messages");
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                }
+            }
+            Some(Err(e)) => return Err(anyhow::anyhow!("ZMQ receive error: {e}")),
+            None => return Err(anyhow::anyhow!("ZMQ stream closed")),
+        }
+    }
+}
+
 async fn run_zmq_listener(
     endpoint: &str,
     tx: NewBlockSender,

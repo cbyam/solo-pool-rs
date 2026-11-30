@@ -1,14 +1,21 @@
 //! mining/policy.rs
 //!
-//! Template policy, observe mode (experimental, `[template_policy]`).
+//! Template policy (experimental, `[template_policy]`): the classifier run
+//! on each template, and what it found.
 //!
 //! The observer checks every transaction of a block template against the
 //! Knots-style rules in the `tx-datacarrier-policy` crate and records what
-//! the rules would decline: per-rule Prometheus counters, a log line, and a
-//! snapshot for `/stats`. It changes nothing. The job miners receive and the
-//! block a share would assemble are built from the node's template exactly
-//! as with the policy off, and the engine runs the observer after the job
-//! has been broadcast, off its own task.
+//! the rules decline: per-rule Prometheus counters, a log line, and a
+//! snapshot for `/stats`. It changes nothing itself.
+//!
+//! - Observe mode: the job miners receive is built from the node's template
+//!   exactly as with the policy off, and the engine runs the observer after
+//!   the job has been broadcast, off its own task.
+//! - Enforce mode: the engine classifies each template before building a job
+//!   from it (`TemplateObserver::classify`), and `mining::enforce` decides
+//!   what a template that still holds a declined transaction means. The
+//!   observer records the template actually mined, so in enforce mode its
+//!   figures are normally zero.
 //!
 //! Design and rollout: `docs/design/template-policy.md`.
 
@@ -53,11 +60,37 @@ impl Tally {
 
 /// One declined transaction of a template.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Declined {
-    txid: Txid,
-    rule: &'static str,
-    weight: u64,
-    fee: u64,
+pub struct Declined {
+    pub txid: Txid,
+    pub rule: &'static str,
+    pub weight: u64,
+    pub fee: u64,
+}
+
+/// One template, classified.
+#[derive(Debug, Clone, Default)]
+pub struct Classified {
+    /// The template's transactions, weight and fees, coinbase excluded.
+    pub template: Tally,
+    /// The transactions the rules decline, in template order.
+    pub declined: Vec<Declined>,
+}
+
+impl Classified {
+    pub fn is_clean(&self) -> bool {
+        self.declined.is_empty()
+    }
+
+    /// The declined transactions that break a rule themselves, as opposed to
+    /// descendants of one. These are the ones that need a fee delta: a child
+    /// can only be mined with its parent.
+    pub fn roots(&self) -> Vec<(Txid, &'static str)> {
+        self.declined
+            .iter()
+            .filter(|d| d.rule != DESCENDANT)
+            .map(|d| (d.txid, d.rule))
+            .collect()
+    }
 }
 
 /// One rule's share of the current template's declines.
@@ -71,6 +104,7 @@ pub struct RuleTally {
 /// What the policy makes of the template being mined, for `/stats`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicySnapshot {
+    /// "observe" or "enforce".
     pub mode: &'static str,
     /// Height of the template these figures describe.
     pub height: u64,
@@ -86,6 +120,9 @@ pub struct PolicySnapshot {
     /// The `[template_policy]` rule keys set away from their Knots default,
     /// as `key = value`. Empty means the rules are stock Knots 29.3.
     pub non_default_rules: Vec<String>,
+    /// Enforce mode's own state; absent in observe mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enforce: Option<crate::mining::enforce::EnforceSnapshot>,
 }
 
 #[derive(Default)]
@@ -101,6 +138,7 @@ struct State {
 }
 
 pub struct TemplateObserver {
+    mode: &'static str,
     rules: Rules,
     non_default_rules: Vec<String>,
     state: parking_lot::Mutex<State>,
@@ -135,8 +173,10 @@ pub fn non_default_rules(rules: &Rules) -> Vec<String> {
 }
 
 impl TemplateObserver {
-    pub fn new(rules: Rules) -> Self {
+    /// `mode` is "observe" or "enforce", for the snapshot and log lines.
+    pub fn new(rules: Rules, mode: &'static str) -> Self {
         Self {
+            mode,
             non_default_rules: non_default_rules(&rules),
             rules,
             state: parking_lot::Mutex::new(State::default()),
@@ -151,7 +191,21 @@ impl TemplateObserver {
     /// Check one template and record the result. Blocking (CPU only): the
     /// engine calls it from the blocking pool.
     pub fn observe(&self, gbt: &GbtResult) {
+        let c = self.classify(gbt);
+        self.record(gbt, c);
+    }
+
+    /// Check one template against the configured rules. CPU only, a few
+    /// milliseconds for a full mainnet template.
+    pub fn classify(&self, gbt: &GbtResult) -> Classified {
         let (template, declined) = classify(gbt, &self.rules);
+        Classified { template, declined }
+    }
+
+    /// Record a template classified by `classify`: counters, log line and
+    /// snapshot.
+    pub fn record(&self, gbt: &GbtResult, c: Classified) {
+        let Classified { template, declined } = c;
 
         let mut by_rule: BTreeMap<&'static str, Tally> = BTreeMap::new();
         let mut total = Tally::default();
@@ -179,7 +233,7 @@ impl TemplateObserver {
                 state.since_start.add(d.weight, d.fee);
                 new.add(d.weight, d.fee);
                 debug!(txid = %d.txid, rule = d.rule, weight = d.weight, fee_sats = d.fee,
-                    "Template policy (observe): transaction would be declined");
+                    mode = self.mode, "Template policy: template holds a declined transaction");
             }
         }
         metrics::template_policy_current(total.txs, total.weight, total.fees_sats);
@@ -190,21 +244,37 @@ impl TemplateObserver {
                 .map(|(rule, t)| format!("{rule}={}", t.txs))
                 .collect::<Vec<_>>()
                 .join(" ");
-            info!(
-                height = gbt.height,
-                new_txs = new.txs,
-                declined_txs = total.txs,
-                declined_weight = total.weight,
-                declined_fees_sats = total.fees_sats,
-                template_txs = template.txs,
-                rules = %rules,
-                "Template policy (observe): template holds transactions the rules \
-                 would decline; template unchanged"
-            );
+            if self.mode == "observe" {
+                info!(
+                    height = gbt.height,
+                    new_txs = new.txs,
+                    declined_txs = total.txs,
+                    declined_weight = total.weight,
+                    declined_fees_sats = total.fees_sats,
+                    template_txs = template.txs,
+                    rules = %rules,
+                    "Template policy (observe): template holds transactions the rules \
+                     would decline; template unchanged"
+                );
+            } else {
+                // Enforce mode mines a template like this only once it has
+                // stopped enforcing (`mining::enforce`, ignored deltas).
+                warn!(
+                    height = gbt.height,
+                    new_txs = new.txs,
+                    declined_txs = total.txs,
+                    declined_weight = total.weight,
+                    declined_fees_sats = total.fees_sats,
+                    template_txs = template.txs,
+                    rules = %rules,
+                    "Template policy (enforce): mining a template that holds declined \
+                     transactions"
+                );
+            }
         }
 
         state.latest = Some(PolicySnapshot {
-            mode: "observe",
+            mode: self.mode,
             height: gbt.height,
             template,
             declined: total,
@@ -214,6 +284,7 @@ impl TemplateObserver {
                 .collect(),
             declined_since_start: state.since_start,
             non_default_rules: self.non_default_rules.clone(),
+            enforce: None,
         });
     }
 }
@@ -382,6 +453,22 @@ mod tests {
     }
 
     #[test]
+    fn only_rule_breakers_need_a_delta() {
+        let (plain, big, child, grandchild) = sample();
+        let gbt = template(
+            "aa",
+            &[(&plain, 100), (&big, 700), (&child, 30), (&grandchild, 5)],
+        );
+        let observer = TemplateObserver::new(Rules::default(), "enforce");
+        let c = observer.classify(&gbt);
+        assert!(!c.is_clean());
+        assert_eq!(c.roots(), vec![(big.compute_txid(), "datacarrier")]);
+        assert!(observer
+            .classify(&template("aa", &[(&plain, 100)]))
+            .is_clean());
+    }
+
+    #[test]
     fn a_clean_template_declines_nothing() {
         let (plain, ..) = sample();
         let small = tx_spending(outpoint(3), vec![op_return(40)]);
@@ -406,7 +493,7 @@ mod tests {
     #[test]
     fn a_transaction_is_counted_once_however_many_templates_hold_it() {
         let (plain, big, child, _) = sample();
-        let observer = TemplateObserver::new(Rules::default());
+        let observer = TemplateObserver::new(Rules::default(), "observe");
         assert!(observer.snapshot().is_none());
 
         // The same template three times: two ntime refreshes on one tip.
@@ -466,7 +553,7 @@ mod tests {
     #[test]
     fn snapshot_json_shape() {
         let (plain, big, ..) = sample();
-        let observer = TemplateObserver::new(Rules::default());
+        let observer = TemplateObserver::new(Rules::default(), "observe");
         observer.observe(&template("aa", &[(&plain, 100), (&big, 700)]));
         let json = serde_json::to_value(observer.snapshot().unwrap()).unwrap();
         assert_eq!(json["mode"], "observe");
@@ -507,7 +594,7 @@ mod tests {
         assert_eq!(non_default_rules(&all).len(), 10);
 
         // And it reaches the snapshot.
-        let observer = TemplateObserver::new(deployed);
+        let observer = TemplateObserver::new(deployed, "observe");
         observer.observe(&template("aa", &[]));
         assert_eq!(observer.snapshot().unwrap().non_default_rules.len(), 2);
     }
