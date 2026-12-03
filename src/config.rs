@@ -134,6 +134,10 @@ pub enum PolicyMode {
     /// Every template is checked and the results recorded. Templates and jobs
     /// are unchanged.
     Observe,
+    /// Declined transactions are deprioritised on the node with a fee delta,
+    /// so the node builds templates without them, and a template that still
+    /// holds one is not handed to miners. See `mining::enforce`.
+    Enforce,
 }
 
 /// `[template_policy]`: Knots-style data-carrier and token rules applied to
@@ -143,7 +147,7 @@ pub enum PolicyMode {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct TemplatePolicyConfig {
-    /// "off" or "observe". Read through `mode()`.
+    /// "off", "observe" or "enforce". Read through `mode()`.
     pub mode: String,
     /// Knots `-datacarriersize`, in bytes.
     pub datacarrier_size: usize,
@@ -189,18 +193,15 @@ impl Default for TemplatePolicyConfig {
 }
 
 impl TemplatePolicyConfig {
-    /// The configured mode. Enforce mode is designed but not in this build,
-    /// so it is refused by name instead of being read as a typo.
+    /// The configured mode.
     pub fn mode(&self) -> Result<PolicyMode> {
         match self.mode.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(PolicyMode::Off),
             "observe" => Ok(PolicyMode::Observe),
-            "enforce" => anyhow::bail!(
-                "[template_policy] mode = \"enforce\" is not available in this version: \
-                 use \"observe\" (templates unchanged) or \"off\""
-            ),
+            "enforce" => Ok(PolicyMode::Enforce),
             other => anyhow::bail!(
-                "[template_policy] mode must be \"off\" or \"observe\" (got \"{other}\")"
+                "[template_policy] mode must be \"off\", \"observe\" or \"enforce\" \
+                 (got \"{other}\")"
             ),
         }
     }
@@ -284,6 +285,13 @@ pub struct ZmqConfig {
     pub hashblock_endpoint: String,
     pub poll_fallback: bool,
     pub poll_interval_ms: u64,
+    /// The node's `-zmqpubrawtx` endpoint. Optional, and read only by the
+    /// template policy in enforce mode: each new mempool transaction is
+    /// classified as it arrives, so a declined one is deprioritised before
+    /// it can reach a template. Without it the pool learns about them from
+    /// the templates and a periodic mempool sweep.
+    #[serde(default)]
+    pub rawtx_endpoint: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -498,9 +506,16 @@ impl Config {
             );
         }
 
-        // An unknown or unavailable mode fails here, with the key named,
-        // instead of being treated as "off" and silently doing nothing.
-        self.template_policy.mode()?;
+        // An unknown mode fails here, with the key named, instead of being
+        // treated as "off" and silently doing nothing.
+        if self.template_policy.mode()? == PolicyMode::Enforce && !self.zmq.poll_fallback {
+            // The rawtx publisher shares the node's ZMQ queue with hashblock
+            // and can delay it by seconds; the poll is what bounds new-tip
+            // latency then (see `ZMQ_GRACE_SECS` in bitcoin/zmq.rs).
+            anyhow::bail!(
+                "[template_policy] mode = \"enforce\" requires [zmq] poll_fallback = true"
+            );
+        }
 
         self.validate_vardiff()
     }
@@ -745,15 +760,32 @@ mod tests {
 
     #[test]
     fn template_policy_bad_mode_fails_at_boot_naming_the_key() {
-        for (mode, needle) in [("enforce", "not available"), ("on", "must be")] {
-            let mut cfg = example_config();
-            cfg.template_policy.mode = mode.to_string();
-            let err = cfg.validate().unwrap_err().to_string();
-            assert!(
-                err.contains("[template_policy] mode") && err.contains(needle),
-                "unexpected error for {mode}: {err}"
-            );
-        }
+        let mut cfg = example_config();
+        cfg.template_policy.mode = "on".to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("[template_policy] mode") && err.contains("must be"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn enforce_mode_requires_the_tip_poll() {
+        let mut cfg = example_config();
+        cfg.template_policy.mode = "enforce".to_string();
+        cfg.zmq.poll_fallback = true;
+        cfg.validate().expect("enforce with the poll on is valid");
+        assert_eq!(
+            cfg.template_policy.mode().unwrap(),
+            super::PolicyMode::Enforce
+        );
+
+        cfg.zmq.poll_fallback = false;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("enforce") && err.contains("poll_fallback"),
+            "{err}"
+        );
     }
 
     /// The example config with its environment overrides applied, the way
@@ -800,11 +832,24 @@ mod tests {
         let cfg = example_with_env(true, &[]).unwrap();
         assert_eq!(cfg.template_policy.mode().unwrap(), super::PolicyMode::Off);
 
-        // enforce is refused through the environment as it is in the file.
-        let err = example_with_env(true, &[("SOLO_POOL_TEMPLATE_POLICY__MODE", "enforce")])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("[template_policy] mode"), "{err}");
+        // enforce can be set through the environment as in the file, and
+        // the poll requirement applies there too.
+        let cfg =
+            example_with_env(true, &[("SOLO_POOL_TEMPLATE_POLICY__MODE", "enforce")]).unwrap();
+        assert_eq!(
+            cfg.template_policy.mode().unwrap(),
+            super::PolicyMode::Enforce
+        );
+        let err = example_with_env(
+            true,
+            &[
+                ("SOLO_POOL_TEMPLATE_POLICY__MODE", "enforce"),
+                ("SOLO_POOL_ZMQ__POLL_FALLBACK", "false"),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("poll_fallback"), "{err}");
     }
 
     #[test]

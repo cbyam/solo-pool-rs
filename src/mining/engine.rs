@@ -10,7 +10,10 @@ use crate::{
     bitcoin::{rpc::RpcClient, template, zmq::NewBlockReceiver},
     config::PoolConfig,
     error::PoolError,
-    mining::policy::{PolicySnapshot, TemplateObserver},
+    mining::{
+        enforce::{Enforcer, Verdict, REFETCH_AFTER},
+        policy::{Classified, PolicySnapshot, TemplateObserver},
+    },
     settings::RuntimeSettings,
     stats::PoolStats,
 };
@@ -142,10 +145,22 @@ pub struct TemplateEngine {
     last_template_ok: parking_lot::Mutex<Option<Instant>>,
     last_template_error: parking_lot::Mutex<Option<String>>,
 
-    /// Template policy in observe mode (experimental); None when the policy
-    /// is off. It reads each template after its job has gone out and never
-    /// changes one.
+    /// Template policy (experimental); None when the policy is off. In
+    /// observe mode it reads each template after its job has gone out and
+    /// never changes one.
     policy_observer: Option<Arc<TemplateObserver>>,
+
+    /// Template policy in enforce mode; None otherwise. With it, a template
+    /// that still holds a declined transaction is not mined (see `refresh`).
+    enforcer: Option<Arc<Enforcer>>,
+}
+
+/// What a refresh asks of the engine loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Done,
+    /// The template was held back (enforce mode): fetch again after this.
+    RefetchIn(Duration),
 }
 
 /// Snapshot of the engine's template health for the dashboard.
@@ -180,6 +195,7 @@ impl TemplateEngine {
         settings: Arc<RuntimeSettings>,
         stats: Arc<PoolStats>,
         policy_observer: Option<Arc<TemplateObserver>>,
+        enforcer: Option<Arc<Enforcer>>,
     ) -> Arc<Self> {
         let (job_tx, _) = broadcast::channel(JOB_BROADCAST_CAP);
         Arc::new(Self {
@@ -194,6 +210,7 @@ impl TemplateEngine {
             last_template_ok: parking_lot::Mutex::new(None),
             last_template_error: parking_lot::Mutex::new(None),
             policy_observer,
+            enforcer,
         })
     }
 
@@ -201,7 +218,9 @@ impl TemplateEngine {
     /// dashboard. None when the policy is off or no template has been
     /// checked yet.
     pub fn policy_snapshot(&self) -> Option<PolicySnapshot> {
-        self.policy_observer.as_ref()?.snapshot()
+        let mut snap = self.policy_observer.as_ref()?.snapshot()?;
+        snap.enforce = self.enforcer.as_ref().map(|e| e.snapshot());
+        Some(snap)
     }
 
     /// Template freshness and the last refresh failure, for the dashboard.
@@ -312,7 +331,8 @@ impl TemplateEngine {
     /// settings change so miners switch to the new payout address without
     /// waiting for the next block or ntime tick.
     pub async fn force_refresh(&self) {
-        self.refresh(true).await;
+        // A held template is fetched again by the loop's next ntime tick.
+        let _ = self.refresh(true).await;
     }
 
     /// Subscribe to new-job broadcasts. Call this when a miner session connects.
@@ -337,8 +357,14 @@ impl TemplateEngine {
     /// Main loop: refresh the template whenever a new block arrives,
     /// and periodically push a ntime-updated job to keep ASIC hardware active.
     pub async fn run(self: Arc<Self>, mut new_block: NewBlockReceiver) {
+        // When to fetch again after a held template (enforce mode only).
+        let refetch_at = |r: Refresh| match r {
+            Refresh::Done => None,
+            Refresh::RefetchIn(d) => Some(tokio::time::Instant::now() + d),
+        };
+
         // Do an immediate fetch on startup
-        self.refresh(true).await;
+        let mut refetch = refetch_at(self.refresh(true).await);
 
         let mut ntime_tick = tokio::time::interval(Duration::from_secs(NTIME_REFRESH_SECS));
         ntime_tick.tick().await; // discard the immediate first tick
@@ -351,7 +377,7 @@ impl TemplateEngine {
                         break;
                     }
                     // New block: full GBT refresh, miners must abandon old work
-                    self.refresh(true).await;
+                    refetch = refetch_at(self.refresh(true).await);
                     // Reset the ntime timer so we don't send a redundant notify
                     // right after the block notify
                     ntime_tick.reset();
@@ -359,14 +385,28 @@ impl TemplateEngine {
                 _ = ntime_tick.tick() => {
                     // Periodic ntime refresh: new job_id + current wall-clock time,
                     // but miners may keep working on current nonce ranges (clean=false)
-                    self.refresh(false).await;
+                    refetch = refetch_at(self.refresh(false).await);
+                }
+                _ = async { tokio::time::sleep_until(refetch.unwrap()).await }, if refetch.is_some() => {
+                    // A held template: the deltas set since have had the
+                    // cache window to reach the node's template.
+                    refetch = refetch_at(self.refresh(false).await);
                 }
             }
         }
     }
 
     /// Fetch a fresh GBT and push it out to all connected sessions.
-    async fn refresh(&self, clean_jobs: bool) {
+    ///
+    /// In enforce mode a template that still holds a declined transaction is
+    /// not mined at an unchanged tip: the current job stays. At a new tip (or
+    /// with no job yet) it is mined as it is, so miners move to the new tip
+    /// with every payment in it; a declined transaction slipping into a block
+    /// is acceptable, keeping payments out is not. Either way the engine
+    /// fetches again once GBT's cache window has passed
+    /// (`Refresh::RefetchIn`), and the job that replaces the dirty one goes
+    /// out with clean = false: the work on it stays valid on the same tip.
+    async fn refresh(&self, clean_jobs: bool) -> Refresh {
         // Hard safety gate: never build a job unless the payout address
         // validates against the node's chain. A wrong-network address would
         // still produce a *valid* coinbase script (the script encodes no
@@ -380,11 +420,63 @@ impl TemplateEngine {
             self.note_template_failure(
                 "mining paused: no valid payout address for the node's network".to_string(),
             );
-            return;
+            return Refresh::Done;
         };
 
+        let fetched_at = Instant::now();
         match self.rpc.get_block_template() {
             Ok(gbt) => {
+                // Enforce mode: classify before anything is built from it.
+                let mut outcome = Refresh::Done;
+                let mut classified: Option<Classified> = None;
+                if let (Some(enforcer), Some(observer)) = (&self.enforcer, &self.policy_observer) {
+                    if enforcer.active() {
+                        let c = observer.classify(&gbt);
+                        if c.is_clean() {
+                            enforcer.note_clean_template();
+                            classified = Some(c);
+                        } else {
+                            let new_tip = tip_moved(
+                                self.current_job
+                                    .read()
+                                    .await
+                                    .as_ref()
+                                    .map(|j| j.prev_hash.as_str()),
+                                &template::stratum_prev_hash(&gbt.prev_hash).unwrap_or_default(),
+                            );
+                            match enforcer.on_dirty_template(&c.roots(), fetched_at, new_tip) {
+                                Verdict::Hold => {
+                                    // The node answered: holding a template is
+                                    // not a node problem, so the dashboard's
+                                    // template age must not climb towards
+                                    // "Node stale".
+                                    *self.last_template_ok.lock() = Some(Instant::now());
+                                    *self.last_template_error.lock() = None;
+                                    debug!(
+                                        height = gbt.height,
+                                        declined = c.declined.len(),
+                                        "Template policy (enforce): template holds declined \
+                                         transactions; keeping the current job"
+                                    );
+                                    return Refresh::RefetchIn(REFETCH_AFTER);
+                                }
+                                Verdict::MineAndRefetch => {
+                                    info!(
+                                        height = gbt.height,
+                                        declined = c.declined.len(),
+                                        "Template policy (enforce): new tip's template still \
+                                         holds declined transactions; mining it as it is \
+                                         until a clean template arrives"
+                                    );
+                                    outcome = Refresh::RefetchIn(REFETCH_AFTER);
+                                    classified = Some(c);
+                                }
+                                Verdict::Mine => classified = Some(c),
+                            }
+                        }
+                    }
+                }
+
                 match template::build_job(
                     &gbt,
                     &coinbase_address,
@@ -422,6 +514,9 @@ impl TemplateEngine {
                                 prev_hash = %job.prev_hash,
                                 "Chain tip changed — broadcasting clean job"
                             );
+                            if let Some(enforcer) = &self.enforcer {
+                                enforcer.note_new_tip();
+                            }
                         }
 
                         // Push into history
@@ -451,7 +546,11 @@ impl TemplateEngine {
                         // takes to reach them and cannot hold up the next
                         // refresh or a block submission.
                         if let Some(observer) = self.policy_observer.clone() {
-                            task::spawn_blocking(move || observer.observe(&gbt));
+                            task::spawn_blocking(move || match classified {
+                                // Enforce mode classified it already.
+                                Some(c) => observer.record(&gbt, c),
+                                None => observer.observe(&gbt),
+                            });
                         }
                     }
                     Err(e) => {
@@ -459,10 +558,12 @@ impl TemplateEngine {
                         self.note_template_failure(format!("failed to build job: {e}"));
                     }
                 }
+                outcome
             }
             Err(e) => {
                 error!("getblocktemplate failed: {e}");
                 self.note_template_failure(format!("getblocktemplate failed: {e}"));
+                Refresh::Done
             }
         }
     }

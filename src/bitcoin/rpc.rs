@@ -293,6 +293,83 @@ impl RpcClient {
         })
     }
 
+    // ── Template policy, enforce mode ────────────────────────────────────────
+    //
+    // Called only from the policy task, on an `RpcClient` of its own, so none
+    // of these wait in line with `getblocktemplate` or `submitblock` (see
+    // "Latency" in docs/design/template-policy.md).
+
+    /// `getnetworkinfo.subversion`, e.g. `/Satoshi:29.3.0/Knots:20260507/`.
+    pub fn subversion(&self) -> Result<String, PoolError> {
+        let info: Value =
+            self.call_with_refresh(|c| c.call("getnetworkinfo", &[]).map_err(PoolError::Rpc))?;
+        value_as_string(&info, "subversion")
+    }
+
+    /// Seconds the node has been running. A value lower than the last one
+    /// read means the node restarted.
+    pub fn uptime(&self) -> Result<u64, PoolError> {
+        let v: Value = self.call_with_refresh(|c| c.call("uptime", &[]).map_err(PoolError::Rpc))?;
+        v.as_u64()
+            .ok_or_else(|| PoolError::Other(anyhow!("unexpected uptime response: {v}")))
+    }
+
+    /// Every txid in the node's mempool.
+    pub fn raw_mempool(&self) -> Result<Vec<String>, PoolError> {
+        let v: Value =
+            self.call_with_refresh(|c| c.call("getrawmempool", &[]).map_err(PoolError::Rpc))?;
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .ok_or_else(|| PoolError::Other(anyhow!("unexpected getrawmempool response")))
+    }
+
+    /// The serialized transaction, for a transaction in the mempool. Works
+    /// without `-txindex`: the node looks in its mempool first.
+    pub fn raw_transaction(&self, txid: &str) -> Result<Vec<u8>, PoolError> {
+        let v: Value = self.call_with_refresh(|c| {
+            c.call("getrawtransaction", &[json!(txid), json!(false)])
+                .map_err(PoolError::Rpc)
+        })?;
+        let hex_str = v
+            .as_str()
+            .ok_or_else(|| PoolError::Other(anyhow!("unexpected getrawtransaction response")))?;
+        hex::decode(hex_str)
+            .map_err(|e| PoolError::Other(anyhow!("getrawtransaction returned bad hex: {e}")))
+    }
+
+    /// The node's `getprioritisedtransactions`: every fee delta it holds,
+    /// whoever set it.
+    pub fn prioritised_transactions(&self) -> Result<Vec<PrioritisedEntry>, PoolError> {
+        let v: Value = self.call_with_refresh(|c| {
+            c.call("getprioritisedtransactions", &[])
+                .map_err(PoolError::Rpc)
+        })?;
+        parse_prioritised(&v)
+    }
+
+    /// `prioritisetransaction <txid> <priority_delta> <fee_delta>`. Deltas add
+    /// to what the node already holds for the txid. `priority_delta` must be
+    /// 0 on Core and Roots, where the argument is a dummy.
+    pub fn prioritise_transaction(
+        &self,
+        txid: &str,
+        priority_delta: f64,
+        fee_delta: i64,
+    ) -> Result<(), PoolError> {
+        let _: Value = self.call_with_refresh(|c| {
+            c.call(
+                "prioritisetransaction",
+                &[json!(txid), json!(priority_delta), json!(fee_delta)],
+            )
+            .map_err(PoolError::Rpc)
+        })?;
+        Ok(())
+    }
+
     pub fn network_hashrate(
         &self,
         blocks: Option<u64>,
@@ -388,9 +465,73 @@ fn value_as_u32(v: &Value, key: &str) -> Result<u32, PoolError> {
     })
 }
 
+/// One entry of `getprioritisedtransactions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrioritisedEntry {
+    pub txid: String,
+    /// Sum of every fee delta set for the txid, in sats.
+    pub fee_delta: i64,
+    /// False once the transaction left the mempool without being mined
+    /// (expired, evicted, replaced): the node keeps the delta until a block
+    /// confirms the transaction or a conflict.
+    pub in_mempool: bool,
+}
+
+fn parse_prioritised(v: &Value) -> Result<Vec<PrioritisedEntry>, PoolError> {
+    let obj = v.as_object().ok_or_else(|| {
+        PoolError::Other(anyhow!("unexpected getprioritisedtransactions response"))
+    })?;
+    obj.iter()
+        .map(|(txid, e)| {
+            let fee_delta = e.get("fee_delta").and_then(Value::as_i64).ok_or_else(|| {
+                PoolError::Other(anyhow!(
+                    "getprioritisedtransactions: {txid} has no fee_delta"
+                ))
+            })?;
+            Ok(PrioritisedEntry {
+                txid: txid.clone(),
+                fee_delta,
+                in_mempool: e
+                    .get("in_mempool")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{effective_timeout_secs, redact_url, MIN_TIMEOUT_SECS};
+
+    #[test]
+    fn prioritised_entries_parse_from_core_and_knots_shapes() {
+        // Core lists modified_fee only for mempool entries; Knots adds
+        // priority_delta. Neither matters here.
+        let v = serde_json::json!({
+            "aa": {"fee_delta": -1000000003, "in_mempool": true, "modified_fee": -999997753},
+            "bb": {"fee_delta": 5000, "in_mempool": false, "priority_delta": -1e17},
+        });
+        let mut got = super::parse_prioritised(&v).unwrap();
+        got.sort_by(|a, b| a.txid.cmp(&b.txid));
+        assert_eq!(
+            got,
+            vec![
+                super::PrioritisedEntry {
+                    txid: "aa".into(),
+                    fee_delta: -1_000_000_003,
+                    in_mempool: true
+                },
+                super::PrioritisedEntry {
+                    txid: "bb".into(),
+                    fee_delta: 5000,
+                    in_mempool: false
+                },
+            ]
+        );
+        assert!(super::parse_prioritised(&serde_json::json!([])).is_err());
+        assert!(super::parse_prioritised(&serde_json::json!({"cc": {}})).is_err());
+    }
 
     #[test]
     fn userinfo_is_redacted_from_urls() {

@@ -1191,11 +1191,12 @@ tr:last-child td { border-bottom: none; }
       <div class="sub" id="v-btc-change">24h: &mdash;</div>
     </div>
     <div class="kpi" id="kpi-policy" hidden>
-      <div class="label" title="EXPERIMENTAL ([template_policy] in the config). Observe mode checks each block template against Bitcoin Knots' data-carrier and token rules and records what they would decline. The template is mined unchanged.">Template policy</div>
-      <div class="val" id="v-policy-declined" title="Transactions in the template being mined that the rules would decline">&mdash;</div>
-      <div class="sub" id="v-policy-share" title="Share of the template's transactions, weight and fees. The fee share is an upper bound on the cost: a node that left these transactions out would fill the space with others.">&mdash;</div>
-      <div class="sub" id="v-policy-since" title="Distinct transactions the rules would have declined since the pool started, and what they paid">&mdash;</div>
-      <div class="sub" id="v-policy-rules" title="Observe mode: the template is mined unchanged. Rules: the [template_policy] keys set away from their Knots 29.3 default">&mdash;</div>
+      <div class="label" title="EXPERIMENTAL ([template_policy] in the config). Each block template is checked against Bitcoin Knots' data-carrier and token rules. Observe mode records what they would decline and mines the template unchanged. Enforce mode deprioritises declined transactions on the node so its templates leave them out.">Template policy</div>
+      <div class="val" id="v-policy-head">&mdash;</div>
+      <div class="sub" id="v-policy-mode"><span id="v-policy-led" class="led led-off led-sm"></span><span id="v-policy-mode-text">&mdash;</span></div>
+      <div class="sub trunc" id="v-policy-rules">&mdash;</div>
+      <div class="sub" id="v-policy-template">&mdash;</div>
+      <div class="sub" id="v-policy-since">&mdash;</div>
     </div>
   </div>
 </section>
@@ -1788,31 +1789,141 @@ function renderNode(d) {
   pill.classList.toggle('bad', level === 'bad');
 }
 
-// Template policy (experimental, observe mode). /stats carries the object only
+// Template policy (experimental). /stats carries the object only
 // while the policy is on, so with it off the tile stays hidden and the page is
 // as it was.
+const POLICY_RULE_NAMES = {
+  'tokens-runes': 'Runes',
+  'tokens-olga': 'Olga',
+  'parasite-cat21': 'CAT-21',
+  'datacarrier': 'OP_RETURN',
+  'txn-datacarrier-exceeded': 'OP_RETURN',
+  'multi-op-return': 'Extra OP_RETURNs',
+  'bare-datacarrier': 'Bare data',
+  'txn-datacarrier-nonstandard': 'Script data',
+  'bare-multisig': 'Bare multisig',
+  'bare-pubkey': 'Bare pubkey',
+  'witness-size': 'Large scripts',
+  'script-size': 'Large scripts',
+  'scriptcheck-size': 'Large scripts',
+  'scriptpubkey-size': 'Large scripts',
+  'scriptsig-size': 'Large scripts',
+  'descendant': 'Descendants',
+  'adopted': 'Set before restart',
+};
+
+// Merge rule tallies under their display names, largest first.
+function policyByName(list) {
+  const m = new Map();
+  for (const r of list) {
+    const name = POLICY_RULE_NAMES[r.rule] || r.rule;
+    m.set(name, (m.get(name) || 0) + r.txs);
+  }
+  return [...m.entries()].sort((a, b) => b[1] - a[1]);
+}
+
+function policyRulesLine(el, list, emptyText, what) {
+  const merged = policyByName(list);
+  if (!merged.length) {
+    el.textContent = emptyText;
+    el.title = '';
+    return;
+  }
+  const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+  el.textContent = merged.slice(0, 2).map(([n, c]) => n + ' ' + compact.format(c)).join(' · ')
+    + (merged.length > 2 ? ' · +' + (merged.length - 2) + ' more' : '');
+  el.title = what + ', by the rule each broke:\n'
+    + merged.map(([n, c]) => n + ': ' + c.toLocaleString()).join('\n');
+}
+
+// "/Satoshi:32.1.0/" -> "Core 32.1.0"; Knots adds its own "/Knots:..." part.
+function policyNodeName(sub) {
+  const knots = /Knots:([^/]+)/.exec(sub || '');
+  if (knots) return 'Knots ' + knots[1];
+  const core = /Satoshi:([^/]+)/.exec(sub || '');
+  return core ? 'Core ' + core[1] : (sub || 'the node');
+}
+
+const txWord = n => n.toLocaleString() + (n === 1 ? ' tx' : ' txs');
+
 function renderPolicy(d) {
   const p = d.template_policy;
   const card = document.getElementById('kpi-policy');
   card.hidden = !p;
   if (!p) return;
-  const t = p.template, x = p.declined, all = p.declined_since_start;
+  const t = p.template, x = p.declined, all = p.declined_since_start, e = p.enforce;
   const share = (part, whole) => whole > 0 ? fmtPct(part / whole * 100) : '0%';
-  const val = document.getElementById('v-policy-declined');
-  val.textContent = x.txs.toLocaleString() + (x.txs === 1 ? ' tx declined' : ' txs declined');
-  val.title = 'Transactions in the template being mined (height ' + p.height.toLocaleString()
-    + ') that the rules would decline'
-    + (p.declined_by_rule.length
-      ? ':\n' + p.declined_by_rule.map(r => r.rule + ': ' + r.txs.toLocaleString()).join('\n')
-      : '');
-  document.getElementById('v-policy-share').textContent =
-    'of ' + t.txs.toLocaleString() + (t.txs === 1 ? ' tx' : ' txs') + ' · weight ' + share(x.weight, t.weight)
-    + ' · fees ' + share(x.fees_sats, t.fees_sats);
-  document.getElementById('v-policy-since').textContent =
-    'Since start: ' + all.txs.toLocaleString() + (all.txs === 1 ? ' tx · ' : ' txs · ')
-    + (all.fees_sats / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 }) + ' BTC';
-  document.getElementById('v-policy-rules').textContent = 'Observe · rules: '
-    + (p.non_default_rules.length ? p.non_default_rules.join(', ') : 'Knots defaults');
+  const head = document.getElementById('v-policy-head');
+  const led = document.getElementById('v-policy-led');
+  const modeText = document.getElementById('v-policy-mode-text');
+  const modeEl = document.getElementById('v-policy-mode');
+  const rulesEl = document.getElementById('v-policy-rules');
+  const tplEl = document.getElementById('v-policy-template');
+  const sinceEl = document.getElementById('v-policy-since');
+  const custom = p.non_default_rules.length
+    ? 'Rules changed from the Knots 29.3 defaults: ' + p.non_default_rules.join(', ')
+    : 'Rules: the Knots 29.3 defaults';
+  const tplLine = 'Mining ' + txWord(t.txs);
+  const atHeight = 'Template for height ' + p.height.toLocaleString() + '. ';
+  tplEl.classList.remove('ok', 'warn');
+  modeEl.classList.remove('warn');
+
+  if (!e) {
+    head.textContent = txWord(x.txs) + ' declined';
+    head.title = 'Transactions in the template being mined that the rules would decline. Observe mode mines them anyway.';
+    led.className = 'led led-off led-sm';
+    modeText.textContent = 'Observing · mined anyway';
+    modeEl.title = 'Observe mode: the pool records what the rules would decline and changes nothing. ' + custom;
+    policyRulesLine(rulesEl, p.declined_by_rule, 'Nothing declined in this template', 'Declined in the template being mined');
+    tplEl.textContent = tplLine + (x.txs ? ' · weight ' + share(x.weight, t.weight) + ' · fees ' + share(x.fees_sats, t.fees_sats) : '');
+    tplEl.title = atHeight + 'The declined share of the template\'s weight and fees. The fee share is an upper bound on what enforcing would cost: the node would fill the space with other transactions.';
+    sinceEl.textContent = 'Since start: ' + txWord(all.txs) + ' · '
+      + (all.fees_sats / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 }) + ' BTC';
+    sinceEl.title = 'Distinct transactions the rules would have declined since the pool started, and what they paid';
+    return;
+  }
+
+  const node = policyNodeName(e.node);
+  if (e.status === 'refused') {
+    head.textContent = 'Not enforcing';
+    head.title = 'Enforce mode stopped. The pool mines the node\'s templates as they are and has cancelled its fee deltas.';
+    led.className = 'led led-warn led-sm';
+    modeEl.classList.add('warn');
+    modeText.textContent = 'Stopped: ' + (e.refused_reason || 'see the pool log');
+    modeEl.title = 'Fix the node (on Knots, set blockprioritysize=0) and restart the pool.';
+    policyRulesLine(rulesEl, p.declined_by_rule, 'Nothing declined in this template', 'Declined in the template being mined');
+    tplEl.textContent = tplLine + (x.txs ? ' · ' + x.txs.toLocaleString() + ' declined' : '');
+    tplEl.title = atHeight;
+  } else {
+    const starting = e.status === 'starting';
+    head.textContent = txWord(e.deltas_active) + ' kept out';
+    head.title = 'Declined mempool transactions the pool has deprioritised on the node, so its templates leave them out. '
+      + 'The deltas are node-global: anything else that builds blocks from this node gets the same filter.';
+    led.className = 'led ' + (starting ? 'led-warn' : 'led-on') + ' led-sm';
+    modeText.textContent = (starting ? 'Starting on ' : 'Enforcing on ') + node
+      + (e.rawtx ? '' : ' · no rawtx feed');
+    modeEl.title = (e.rawtx
+      ? 'New mempool transactions are classified as they arrive (ZMQ rawtx), with a full mempool sweep every 5 minutes. '
+      : 'No [zmq] rawtx_endpoint: new transactions are found by a mempool sweep every 30 s, so more templates get held. ')
+      + custom;
+    policyRulesLine(rulesEl, e.kept_out_by_rule, starting ? 'Sweeping the mempool…' : 'Nothing to keep out', 'Kept out of templates');
+    if (x.txs) {
+      tplEl.textContent = tplLine + ' · ' + x.txs.toLocaleString() + ' declined';
+      tplEl.classList.add('warn');
+      tplEl.title = atHeight + 'The newest template still holds declined transactions, so the pool keeps miners on the previous job and fetches again in a few seconds.';
+    } else {
+      tplEl.textContent = tplLine + ' · clean';
+      tplEl.classList.add('ok');
+      tplEl.title = atHeight + 'The template being mined holds no transaction the rules decline';
+    }
+  }
+  sinceEl.textContent = e.templates_held_total.toLocaleString() + ' held · '
+    + e.dirty_tip_jobs_total.toLocaleString() + ' mined dirty';
+  sinceEl.title = 'Since the pool started. Held: a template that still held a declined transaction was not mined (miners kept the previous job). '
+    + 'Mined dirty: at a new tip, the template still held a declined transaction and was mined as it was, so miners kept working with every payment in it; that transaction could reach a block.\n'
+    + 'Deltas set: ' + e.deltas_set_total.toLocaleString()
+    + ' · cancelled (left the mempool unmined): ' + e.deltas_cancelled_total.toLocaleString()
+    + ' · ignored by the node: ' + e.delta_ignored_total.toLocaleString();
 }
 
 // Stats database health: the pool keeps mining without it, so the only sign

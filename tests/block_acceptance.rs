@@ -58,19 +58,7 @@ fn bitcoin_cli_bin() -> String {
 /// as it is in CI, a failed probe panics rather than skipping, so a broken
 /// install cannot turn the job green by skipping everything.
 fn have_binaries() -> bool {
-    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let ok = *PROBED.get_or_init(|| {
-        let probe = |b: &str| {
-            Command::new(b)
-                .arg("-version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        };
-        probe(&bitcoind_bin()) && probe(&bitcoin_cli_bin())
-    });
+    let ok = node_version().is_some();
     if !ok && std::env::var_os("BITCOIND").is_some() {
         panic!(
             "$BITCOIND is set but `{} -version` or `{} -version` failed",
@@ -79,6 +67,28 @@ fn have_binaries() -> bool {
         );
     }
     ok
+}
+
+/// `bitcoind -version` output, or `None` if either binary fails to run.
+/// Probed once per test process, for the reason given on `have_binaries`.
+fn node_version() -> Option<&'static str> {
+    static PROBED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PROBED
+        .get_or_init(|| {
+            let probe = |b: &str| {
+                Command::new(b)
+                    .arg("-version")
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            };
+            let version = probe(&bitcoind_bin())?;
+            probe(&bitcoin_cli_bin())?;
+            Some(version)
+        })
+        .as_deref()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -91,9 +101,14 @@ struct Regtest {
     child: Child,
 }
 impl Regtest {
-    fn start(datadir: &Path, rpc_port: u16, p2p_port: u16) -> Self {
+    fn start_with(datadir: &Path, rpc_port: u16, p2p_port: u16, extra: &[String]) -> Self {
         std::fs::create_dir_all(datadir).unwrap();
         let child = Command::new(bitcoind_bin())
+            // No inbound P2P: the node also binds an onion port at P2P port
+            // + 1, which can land on a port another free_port() call handed
+            // out, and the node then fails to start (review guide, rule 15).
+            .arg("-listen=0")
+            .args(extra)
             .arg("-regtest")
             .arg(format!("-datadir={}", datadir.display()))
             .arg(format!("-rpcport={rpc_port}"))
@@ -575,9 +590,13 @@ struct Harness {
 }
 
 fn harness(name: &str, extra_config: &str) -> Harness {
+    harness_with(name, extra_config, &[])
+}
+
+fn harness_with(name: &str, extra_config: &str, node_args: &[String]) -> Harness {
     let tmp = std::env::temp_dir().join(format!("solo-pool-e2e-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let node = Regtest::start(&tmp.join("node"), free_port(), free_port());
+    let node = Regtest::start_with(&tmp.join("node"), free_port(), free_port(), node_args);
     let rpc_port = node.rpc_port;
 
     node.cli(&["createwallet", "e2e"]).expect("createwallet");
@@ -835,6 +854,577 @@ fn pool_block_is_accepted_by_node() {
         eprintln!("✅ archived block replayed on restart and confirmed by node");
         drop(pool);
     }
+
+    drop(pool);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Template policy, enforce mode
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The pool's fee delta (`mining::enforce::POOL_FEE_DELTA`).
+const POOL_FEE_DELTA: i64 = -1_000_000_003;
+
+/// Knots policy relaxed so the test's declined transactions reach its
+/// mempool, the way a Core node takes them.
+fn knots_permissive_args() -> Vec<String> {
+    vec!["-datacarriersize=1000".into(), "-rejectparasites=0".into()]
+}
+
+/// Uses the cached probe: a second `-version` run in parallel with others
+/// races on Knots' `settings.json` and can read as "not Knots".
+fn node_is_knots() -> bool {
+    node_version().is_some_and(|v| v.contains("Knots"))
+}
+
+fn cli_json(node: &Regtest, args: &[&str]) -> serde_json::Value {
+    let out = node
+        .cli(args)
+        .unwrap_or_else(|e| panic!("bitcoin-cli {args:?}: {e}"));
+    serde_json::from_str(&out).unwrap_or(serde_json::Value::String(out))
+}
+
+/// Fund `raw_hex` from confirmed coins only (so no test transaction spends
+/// another's change by accident), sign and send it. Returns `(txid, change
+/// vout)`.
+fn fund_sign_send(node: &Regtest, raw_hex: &str) -> (String, Option<u32>) {
+    let funded = cli_json(
+        node,
+        &["fundrawtransaction", raw_hex, r#"{"minconf":1}"#, "false"],
+    );
+    let change = funded["changepos"]
+        .as_i64()
+        .filter(|p| *p >= 0)
+        .map(|p| p as u32);
+    let signed = cli_json(
+        node,
+        &[
+            "signrawtransactionwithwallet",
+            funded["hex"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(signed["complete"], true, "signing failed: {signed}");
+    let txid = node
+        .cli(&["sendrawtransaction", signed["hex"].as_str().unwrap()])
+        .expect("sendrawtransaction");
+    (txid, change)
+}
+
+/// A transaction paying `outputs` (createrawtransaction syntax), with
+/// `locktime`.
+fn send_outputs(node: &Regtest, outputs: &str, locktime: u32) -> (String, Option<u32>) {
+    let raw = node
+        .cli(&["createrawtransaction", "[]", outputs, &locktime.to_string()])
+        .expect("createrawtransaction");
+    fund_sign_send(node, &raw)
+}
+
+/// A transaction with one zero-value output carrying `script` (hex), which
+/// createrawtransaction cannot express: built by hand, version 2, no inputs.
+fn send_script_output(node: &Regtest, script_hex: &str) -> String {
+    let script = hex::decode(script_hex).unwrap();
+    let mut raw = vec![2, 0, 0, 0, 0x00, 0x01];
+    raw.extend_from_slice(&0u64.to_le_bytes());
+    raw.push(script.len() as u8);
+    raw.extend_from_slice(&script);
+    raw.extend_from_slice(&[0, 0, 0, 0]);
+    fund_sign_send(node, &hex::encode(raw)).0
+}
+
+/// The txids the node's own `getblocktemplate` would mine now.
+fn template_txids(node: &Regtest) -> Vec<String> {
+    let t = cli_json(node, &["getblocktemplate", r#"{"rules":["segwit"]}"#]);
+    t["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["txid"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Txids carrying the pool's delta (any non-zero multiple of it).
+fn pool_deltas(node: &Regtest) -> Vec<String> {
+    let p = cli_json(node, &["getprioritisedtransactions"]);
+    p.as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| {
+            let d = e["fee_delta"].as_i64().unwrap_or(0);
+            d != 0 && d % POOL_FEE_DELTA == 0
+        })
+        .map(|(t, _)| t.clone())
+        .collect()
+}
+
+fn wait_for(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    f()
+}
+
+/// A minimal SV1 miner for the enforce test.
+struct Sv1Miner {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+    extranonce1: Vec<u8>,
+    en2_size: usize,
+    en2: u32,
+}
+
+impl Sv1Miner {
+    fn connect(port: u16) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut m = Sv1Miner {
+            writer: stream.try_clone().unwrap(),
+            reader: BufReader::new(stream),
+            extranonce1: vec![],
+            en2_size: 4,
+            en2: 0,
+        };
+        m.send(r#"{"id":1,"method":"mining.subscribe","params":["e2e/1.0"]}"#);
+        let sub = read_until(&mut m.reader, |v| v["id"].as_u64() == Some(1));
+        let res = sub["result"].as_array().unwrap();
+        m.extranonce1 = hex::decode(res[1].as_str().unwrap()).unwrap();
+        m.en2_size = res[2].as_u64().unwrap() as usize;
+        m.send(r#"{"id":2,"method":"mining.authorize","params":["e2e.enforce","x"]}"#);
+        read_until(&mut m.reader, |v| v["id"].as_u64() == Some(2));
+        m
+    }
+
+    fn send(&mut self, s: &str) {
+        self.writer.write_all(s.as_bytes()).unwrap();
+        self.writer.write_all(b"\n").unwrap();
+    }
+
+    /// The next `mining.notify` satisfying `pred` (given the job and its
+    /// clean flag).
+    fn next_job(&mut self, pred: impl Fn(&Notify, bool) -> bool) -> Notify {
+        loop {
+            let v = read_until(&mut self.reader, |v| v["method"] == "mining.notify");
+            let job = parse_notify(&v);
+            let clean = v["params"][8].as_bool().unwrap_or(false);
+            if pred(&job, clean) {
+                return job;
+            }
+        }
+    }
+
+    /// Grind `job` to its network target and submit; true if accepted.
+    fn mine(&mut self, job: &Notify) -> bool {
+        for _ in 0..8 {
+            self.en2 += 1;
+            let e2 = self.en2.to_be_bytes()[4 - self.en2_size..].to_vec();
+            let prefix = header_prefix(job, &self.extranonce1, &e2);
+            let target = compact_to_target_be(job.nbits);
+            let Some(nonce) = grind_to_target(&prefix, &target, Instant::now() + GRIND_CHUNK)
+            else {
+                continue;
+            };
+            self.send(&format!(
+                r#"{{"id":100,"method":"mining.submit","params":["e2e.enforce","{}","{}","{:08x}","{:08x}"]}}"#,
+                job.job_id,
+                hex::encode(&e2),
+                job.ntime,
+                nonce
+            ));
+            let resp = read_until(&mut self.reader, |v| v["id"].as_u64() == Some(100));
+            return resp["result"].as_bool() == Some(true);
+        }
+        false
+    }
+}
+
+/// Longer than the pool's refetch after a dirty template (6.5 s), so a job
+/// read after this wait comes from a template fetched after the deltas.
+const REFETCH_WAIT: Duration = Duration::from_secs(7);
+
+/// Rewrite the `[zmq]` and `[template_policy]` sections. `rules`: extra
+/// `[template_policy]` lines, one per line.
+fn set_policy_config(
+    cfg_path: &Path,
+    mode: &str,
+    zmq_block: u16,
+    zmq_rawtx: Option<u16>,
+    rules: &str,
+) {
+    let cfg = std::fs::read_to_string(cfg_path).unwrap();
+    let start = cfg.find("[zmq]").unwrap();
+    let end = start + cfg[start..].find("\n\n").unwrap();
+    let rawtx = zmq_rawtx
+        .map(|p| format!("rawtx_endpoint = \"tcp://127.0.0.1:{p}\"\n"))
+        .unwrap_or_default();
+    let zmq = format!(
+        "[zmq]\nhashblock_endpoint = \"tcp://127.0.0.1:{zmq_block}\"\n{rawtx}\
+         poll_fallback = true\npoll_interval_ms = 500"
+    );
+    let mut cfg = format!("{}{}{}", &cfg[..start], zmq, &cfg[end..]);
+    if let Some(i) = cfg.find("[template_policy]") {
+        cfg.truncate(i);
+    }
+    cfg.push_str(&format!(
+        "[template_policy]\nmode = \"{mode}\"\nreject_tokens = true\n{rules}"
+    ));
+    std::fs::write(cfg_path, cfg).unwrap();
+}
+
+fn pool_log(cfg_path: &Path) -> String {
+    std::fs::read_to_string(cfg_path.with_extension("log")).unwrap_or_default()
+}
+
+#[test]
+#[ignore = "needs bitcoind/bitcoin-cli; run with: cargo test --release --test block_acceptance -- --ignored --nocapture"]
+fn enforce_mode_keeps_declined_transactions_out_of_mined_blocks() {
+    if !have_binaries() {
+        eprintln!("SKIP: bitcoind/bitcoin-cli not found (set $BITCOIND / $BITCOIN_CLI)");
+        return;
+    }
+    let knots = node_is_knots();
+    let zmq_rawtx = free_port();
+    let zmq_block = free_port();
+    let mut node_args = vec![
+        format!("-zmqpubrawtx=tcp://127.0.0.1:{zmq_rawtx}"),
+        format!("-zmqpubhashblock=tcp://127.0.0.1:{zmq_block}"),
+    ];
+    if knots {
+        // Let the test transactions into a Knots mempool, and turn off the
+        // coin-age priority area, as the enforce documentation asks. With it
+        // on, Knots lets one deprioritised transaction through per template
+        // whatever the deltas say; the next test covers that case.
+        node_args.extend(knots_permissive_args());
+        node_args.push("-blockprioritysize=0".into());
+    }
+    let Harness {
+        tmp,
+        node,
+        stratum_port,
+        cfg_path,
+        ..
+    } = harness_with("enforce", "", &node_args);
+    set_policy_config(&cfg_path, "enforce", zmq_block, Some(zmq_rawtx), "");
+
+    let addr = node.cli(&["getnewaddress"]).unwrap();
+    node.cli(&["generatetoaddress", "120", &addr]).unwrap();
+
+    // ── Mempool before the pool starts: the sweep must find these ────────────
+    let data200 = "ab".repeat(200);
+    let (big, big_change) = send_outputs(&node, &format!(r#"[{{"data":"{data200}"}}]"#), 0);
+    // OP_RETURN OP_13 <4 bytes>: a Runes runestone.
+    let runes = send_script_output(&node, "6a5d04deadbeef");
+    let (cat21, _) = send_outputs(&node, &format!(r#"[{{"{addr}":0.001}}]"#), 21);
+    let child = {
+        let change = big_change.expect("the OP_RETURN transaction has change");
+        let tx = cli_json(&node, &["getrawtransaction", &big, "true"]);
+        let value = tx["vout"][change as usize]["value"].as_f64().unwrap();
+        let raw = node
+            .cli(&[
+                "createrawtransaction",
+                &format!(r#"[{{"txid":"{big}","vout":{change}}}]"#),
+                &format!(r#"[{{"{addr}":{:.8}}}]"#, value - 0.001),
+            ])
+            .unwrap();
+        let signed = cli_json(&node, &["signrawtransactionwithwallet", &raw]);
+        node.cli(&["sendrawtransaction", signed["hex"].as_str().unwrap()])
+            .unwrap()
+    };
+    let ordinary: Vec<String> = (0..5)
+        .map(|_| send_outputs(&node, &format!(r#"[{{"{addr}":0.01}}]"#), 0).0)
+        .collect();
+    let declined = [big.clone(), runes.clone(), cat21.clone(), child.clone()];
+
+    let before = template_txids(&node);
+    for t in declined.iter().chain(&ordinary) {
+        assert!(
+            before.contains(t),
+            "node template lacks {t} before the pool starts"
+        );
+    }
+
+    // ── Enforce mode on ───────────────────────────────────────────────────────
+    let mut pool = Pool::start(&cfg_path, stratum_port);
+    let roots = [&big, &runes, &cat21];
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            let d = pool_deltas(&node);
+            roots.iter().all(|t| d.contains(t))
+        }),
+        "the pool did not deprioritise the declined transactions; log:\n{}",
+        pool_log(&cfg_path)
+    );
+    let deltas = pool_deltas(&node);
+    assert!(!deltas.contains(&child), "a descendant needs no delta");
+    for t in &ordinary {
+        assert!(
+            !deltas.contains(t),
+            "ordinary transaction {t} was deprioritised"
+        );
+    }
+    // GBT may serve its cached template for 5 s after the deltas land.
+    let names = ["big OP_RETURN", "runes", "cat21", "child"];
+    let mut after = vec![];
+    let clean = wait_for(Duration::from_secs(12), || {
+        after = template_txids(&node);
+        declined.iter().all(|t| !after.contains(t))
+    });
+    if !clean {
+        let held: Vec<_> = declined
+            .iter()
+            .zip(names)
+            .filter(|(t, _)| after.contains(t))
+            .map(|(t, n)| format!("{n} {t}"))
+            .collect();
+        panic!(
+            "node template still holds {held:?}; deltas {:?}",
+            cli_json(&node, &["getprioritisedtransactions"])
+        );
+    }
+    for t in &ordinary {
+        assert!(
+            after.contains(t),
+            "node template lost ordinary transaction {t}"
+        );
+    }
+    eprintln!(
+        "✅ sweep: declined transactions deprioritised, node template clean (knots: {knots})"
+    );
+
+    // ── rawtx: a declined transaction arriving after start ───────────────────
+    let data300 = "cd".repeat(300);
+    let (late, _) = send_outputs(&node, &format!(r#"[{{"data":"{data300}"}}]"#), 0);
+    assert!(
+        wait_for(Duration::from_secs(10), || pool_deltas(&node)
+            .contains(&late)),
+        "rawtx: the late transaction was not deprioritised"
+    );
+    eprintln!("✅ rawtx: a new declined transaction was deprioritised");
+
+    // ── A block mined through the pool ────────────────────────────────────────
+    let height = node.cli(&["getblockcount"]).unwrap();
+    let mut miner = Sv1Miner::connect(stratum_port);
+    // At boot the first template may still have held the declined
+    // transactions (mined as it was, since there was no job yet): take the
+    // freshest job, built after the deltas.
+    let job = miner.next_job(|j, _| !j.merkle_branch.is_empty());
+    std::thread::sleep(REFETCH_WAIT);
+    let job = refresh_job(&mut miner.reader, job);
+    assert!(
+        !job.merkle_branch.is_empty(),
+        "the freshest job has no transactions"
+    );
+    assert!(miner.mine(&job), "pool did not accept the block");
+    assert!(
+        wait_for(Duration::from_secs(10), || node
+            .cli(&["getblockcount"])
+            .unwrap()
+            != height),
+        "node did not accept the pool's block"
+    );
+    let hash = node.cli(&["getbestblockhash"]).unwrap();
+    let block = cli_json(&node, &["getblock", &hash, "1"]);
+    let mined: Vec<String> = block["tx"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap().to_string())
+        .collect();
+    for t in declined.iter().chain(std::iter::once(&late)) {
+        assert!(!mined.contains(t), "the pool's block holds declined {t}");
+    }
+    for t in &ordinary {
+        assert!(mined.contains(t), "the pool's block lacks ordinary {t}");
+    }
+    eprintln!("✅ the pool's block: {} txs, none declined", mined.len());
+    drop(miner);
+
+    // ── A new tip whose template is dirty: mined as it is ────────────────────
+    // Without rawtx a declined transaction is first seen in a template. Send
+    // one and at once move the tip with an empty block from the node, so the
+    // new tip's template holds it before any sweep can deprioritise it. The
+    // pool must not leave miners without work or strip the payments: it
+    // mines the template as it is, declined transaction included.
+    pool.stop_gracefully(Duration::from_secs(10));
+    set_policy_config(&cfg_path, "enforce", zmq_block, None, "");
+    let mut pool = Pool::start(&cfg_path, stratum_port);
+    assert!(
+        wait_for(Duration::from_secs(30), || pool_log(&cfg_path)
+            .contains("Template policy (enforce): active")),
+        "enforce mode did not become active"
+    );
+    let mut miner = Sv1Miner::connect(stratum_port);
+    let dirty_logged = || {
+        pool_log(&cfg_path)
+            .matches("new tip's template still holds declined transactions")
+            .count()
+    };
+    let mut leaked = None;
+    for attempt in 1..=3 {
+        let logged_before = dirty_logged();
+        let data = format!("{attempt:02x}").repeat(250);
+        let (dirty, _) = send_outputs(&node, &format!(r#"[{{"data":"{data}"}}]"#), 0);
+        let payment = send_outputs(&node, &format!(r#"[{{"{addr}":0.01}}]"#), 0).0;
+        node.cli(&["generateblock", &addr, "[]"]).unwrap();
+        let new_tip = node.cli(&["getbestblockhash"]).unwrap();
+        let mut new_internal = hex::decode(&new_tip).unwrap();
+        new_internal.reverse();
+        let job = miner.next_job(|j, clean| clean && j.prev_internal[..] == new_internal[..]);
+        if dirty_logged() == logged_before {
+            eprintln!("attempt {attempt}: the new tip's template was already clean; retrying");
+            continue;
+        }
+        assert!(
+            !job.merkle_branch.is_empty(),
+            "the dirty new tip's job has no transactions"
+        );
+        let height = node.cli(&["getblockcount"]).unwrap();
+        assert!(miner.mine(&job), "pool did not accept the block");
+        assert!(
+            wait_for(Duration::from_secs(10), || node
+                .cli(&["getblockcount"])
+                .unwrap()
+                != height),
+            "node did not accept the block mined from a dirty template"
+        );
+        let hash = node.cli(&["getbestblockhash"]).unwrap();
+        let block = cli_json(&node, &["getblock", &hash, "1"]);
+        let mined: Vec<&str> = block["tx"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap())
+            .collect();
+        assert!(
+            mined.contains(&payment.as_str()),
+            "the payment is missing: {block}"
+        );
+        leaked = Some(mined.contains(&dirty.as_str()));
+        break;
+    }
+    let Some(leaked) = leaked else {
+        panic!(
+            "never saw a dirty template at a new tip; log:\n{}",
+            pool_log(&cfg_path)
+        );
+    };
+    eprintln!(
+        "✅ dirty new tip: mined as it is with its payments, block accepted \
+         (declined transaction included: {leaked})"
+    );
+    drop(miner);
+
+    // ── Rules loosened: deltas on transactions they now accept are released ──
+    // The 300-byte OP_RETURN from the rawtx step still sits in the mempool
+    // with its delta; the Runes transaction too. With a 1,000-byte cap the
+    // first passes and must lose its delta at start; Runes stays declined.
+    assert!(
+        pool_deltas(&node).contains(&late),
+        "late lost its delta early"
+    );
+    pool.stop_gracefully(Duration::from_secs(10));
+    set_policy_config(
+        &cfg_path,
+        "enforce",
+        zmq_block,
+        None,
+        "datacarrier_size = 1000\n",
+    );
+    let mut pool = Pool::start(&cfg_path, stratum_port);
+    assert!(
+        wait_for(Duration::from_secs(30), || !pool_deltas(&node)
+            .contains(&late)),
+        "the delta on a transaction the loosened rules accept was kept; log:\n{}",
+        pool_log(&cfg_path)
+    );
+    assert!(
+        pool_deltas(&node).contains(&runes),
+        "the Runes transaction lost its delta"
+    );
+    eprintln!("✅ rules loosened: deltas on now-accepted transactions released");
+
+    // ── Policy off: the deltas are cancelled at start ─────────────────────────
+    pool.stop_gracefully(Duration::from_secs(10));
+    set_policy_config(&cfg_path, "off", zmq_block, None, "");
+    let pool = Pool::start(&cfg_path, stratum_port);
+    assert!(
+        wait_for(Duration::from_secs(20), || pool_deltas(&node).is_empty()),
+        "deltas left on the node after turning enforce off: {:?}",
+        pool_deltas(&node)
+    );
+    eprintln!("✅ policy off: every pool delta cancelled");
+
+    drop(pool);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A node that ignores the deltas: Knots with its coin-age priority area on
+/// (the default, `blockprioritysize` 100,000). That area adds a transaction
+/// before checking its priority, so the highest-priority deprioritised
+/// transaction reaches every template whatever the deltas say. The pool must
+/// notice, stop enforcing rather than mine coinbase-only for good, and
+/// cancel its deltas.
+#[test]
+#[ignore = "needs bitcoind/bitcoin-cli; run with: cargo test --release --test block_acceptance -- --ignored --nocapture"]
+fn enforce_mode_stops_on_a_node_that_ignores_the_deltas() {
+    if !have_binaries() {
+        eprintln!("SKIP: bitcoind/bitcoin-cli not found (set $BITCOIND / $BITCOIN_CLI)");
+        return;
+    }
+    if !node_is_knots() {
+        // Core and Roots without a priority area honour the deltas; there is
+        // no stock Core node that ignores them to test against.
+        eprintln!("not applicable: this node has no coin-age priority area");
+        return;
+    }
+    let zmq_rawtx = free_port();
+    let zmq_block = free_port();
+    let mut node_args = vec![
+        format!("-zmqpubrawtx=tcp://127.0.0.1:{zmq_rawtx}"),
+        format!("-zmqpubhashblock=tcp://127.0.0.1:{zmq_block}"),
+    ];
+    node_args.extend(knots_permissive_args());
+    let Harness {
+        tmp,
+        node,
+        stratum_port,
+        cfg_path,
+        ..
+    } = harness_with("enforce-ignored", "", &node_args);
+    set_policy_config(&cfg_path, "enforce", zmq_block, Some(zmq_rawtx), "");
+
+    let addr = node.cli(&["getnewaddress"]).unwrap();
+    node.cli(&["generatetoaddress", "120", &addr]).unwrap();
+    for i in 0..3u8 {
+        let data = format!("{i:02x}").repeat(150);
+        send_outputs(&node, &format!(r#"[{{"data":"{data}"}}]"#), 0);
+    }
+    for _ in 0..3 {
+        send_outputs(&node, &format!(r#"[{{"{addr}":0.01}}]"#), 0);
+    }
+
+    let pool = Pool::start(&cfg_path, stratum_port);
+    assert!(
+        wait_for(Duration::from_secs(90), || pool_log(&cfg_path)
+            .contains("stopping enforce mode")),
+        "the pool did not stop enforcing on a node that ignores the deltas; log:\n{}",
+        pool_log(&cfg_path)
+    );
+    assert!(
+        pool_log(&cfg_path).contains("blockprioritysize=0"),
+        "the stop message must say how to fix the node"
+    );
+    assert!(
+        wait_for(Duration::from_secs(20), || pool_deltas(&node).is_empty()),
+        "deltas left on the node after enforce mode stopped: {:?}",
+        pool_deltas(&node)
+    );
+    eprintln!("✅ ignored deltas detected; enforce mode stopped and its deltas cancelled");
 
     drop(pool);
     drop(node);

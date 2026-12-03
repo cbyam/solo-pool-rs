@@ -146,6 +146,13 @@ hashblock_endpoint = "tcp://127.0.0.1:28332"
 poll_fallback = true
 poll_interval_ms = 1000
 
+# The node's -zmqpubrawtx endpoint. Optional; read only by [template_policy]
+# in enforce mode, which classifies each new mempool transaction as it
+# arrives so a declined one is deprioritised before it reaches a template.
+# Without it, enforce mode learns about them from a mempool sweep every 30 s
+# and holds back more templates.
+# rawtx_endpoint = "tcp://127.0.0.1:28333"
+
 [template_policy]
 # EXPERIMENTAL. Keys, metrics and /stats fields in this section may change or
 # be removed in a minor release. The section is optional and off by default.
@@ -159,6 +166,19 @@ poll_interval_ms = 1000
 #              holds a transaction the rules would decline, and the
 #              template_policy object in /stats. Templates, jobs and found
 #              blocks are exactly what they are with "off".
+#   "enforce"  declined transactions get a large negative fee delta on the
+#              node (prioritisetransaction), so its templates leave them out
+#              and fill the space with others. When in doubt the pool
+#              includes: a template that still holds one keeps the current
+#              job at the same tip, but at a new tip it is mined as it is
+#              until a clean template arrives. Raising a limit and
+#              restarting releases the deltas the new rules no longer need.
+#              Needs [zmq] poll_fallback = true; set [zmq] rawtx_endpoint
+#              too. On Knots or Roots set blockprioritysize=0 on the node, or
+#              the pool detects that the deltas are ignored and stops
+#              enforcing. The deltas apply to everything that builds blocks
+#              from this node, and are cancelled at the next start with the
+#              policy off.
 #
 # Behind a Knots node with the same settings, observe should report nothing:
 # the node has already left those transactions out. Behind Bitcoin Core it

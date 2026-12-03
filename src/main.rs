@@ -221,7 +221,8 @@ async fn main() -> Result<()> {
     // ── Template engine ───────────────────────────────────────────────────────
     // Template policy (experimental). Validated at config load, so the mode
     // cannot fail to parse here.
-    let policy_observer = match config.template_policy.mode()? {
+    let policy_mode = config.template_policy.mode()?;
+    let policy_observer = match policy_mode {
         config::PolicyMode::Off => None,
         config::PolicyMode::Observe => {
             let rules = config.template_policy.rules();
@@ -232,8 +233,53 @@ async fn main() -> Result<()> {
                  checked against the rules and the results recorded; the jobs miners \
                  receive are unchanged"
             );
-            Some(Arc::new(TemplateObserver::new(rules)))
+            Some(Arc::new(TemplateObserver::new(rules, "observe")))
         }
+        config::PolicyMode::Enforce => {
+            let rules = config.template_policy.rules();
+            tracing::warn!(
+                ?rules,
+                "[template_policy] mode = \"enforce\" is EXPERIMENTAL: its config keys, \
+                 metrics and /stats fields may change in a minor release. Declined \
+                 transactions get a fee delta on the node so its templates leave them \
+                 out, and a template that still holds one is not mined"
+            );
+            Some(Arc::new(TemplateObserver::new(rules, "enforce")))
+        }
+    };
+    let enforcer = if policy_mode == config::PolicyMode::Enforce {
+        // Its own RPC client: policy calls never queue behind the engine's
+        // getblocktemplate or a submitblock.
+        let policy_rpc = Arc::new(
+            solo_pool_rs::bitcoin::rpc::RpcClient::new(&config.bitcoin_rpc)
+                .context("Creating the template policy's RPC client")?,
+        );
+        let rawtx = config.zmq.rawtx_endpoint.clone().filter(|e| !e.is_empty());
+        if rawtx.is_none() {
+            tracing::warn!(
+                "[template_policy] enforce mode without [zmq] rawtx_endpoint: new \
+                 transactions are seen only by the 30 s mempool sweep and the templates \
+                 themselves, so more templates are held back. Set it to the node's \
+                 -zmqpubrawtx endpoint."
+            );
+        }
+        let enforcer = Arc::new(solo_pool_rs::mining::enforce::Enforcer::new(
+            config.template_policy.rules(),
+            policy_rpc,
+            stats.clone(),
+            rawtx.is_some(),
+        ));
+        enforcer.clone().spawn(rawtx.map(zmq::start_rawtx));
+        Some(enforcer)
+    } else {
+        // Cancel any deltas an earlier enforce run left on the node.
+        if let Ok(cleanup_rpc) = solo_pool_rs::bitcoin::rpc::RpcClient::new(&config.bitcoin_rpc) {
+            tokio::spawn(solo_pool_rs::mining::enforce::clear_leftover_deltas(
+                Arc::new(cleanup_rpc),
+                stats.clone(),
+            ));
+        }
+        None
     };
     let engine = TemplateEngine::new(
         rpc.clone(),
@@ -241,6 +287,7 @@ async fn main() -> Result<()> {
         runtime_settings.clone(),
         stats.clone(),
         policy_observer,
+        enforcer,
     );
 
     // Spawn the template refresh loop
