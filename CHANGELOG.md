@@ -11,6 +11,12 @@ a new capability bumps the **minor** version, and everything else bumps the
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-03
+
+Fixes enforce mode leaving miners without a new job until the next block
+when Bitcoin Core refused a delta for a transaction with dust outputs. Only
+pools running `[template_policy] mode = "enforce"` are affected.
+
 ### Fixed
 - Template policy, enforce mode: miners could be left without a new job
   until the next block. Bitcoin Core refuses `prioritisetransaction` for a
@@ -1351,7 +1357,8 @@ production soak ends quietly.
 - Dashboard rework: worker rendering and stats mapping fixes; reject rate moved
   into the rejected card; best share keyed by vardiff difficulty.
 
-[Unreleased]: https://github.com/cbyam/solo-pool-rs/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/cbyam/solo-pool-rs/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/cbyam/solo-pool-rs/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/cbyam/solo-pool-rs/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/cbyam/solo-pool-rs/compare/v1.0.0-rc.1...v1.0.0
 [1.0.0-rc.1]: https://github.com/cbyam/solo-pool-rs/compare/v0.6.13...v1.0.0-rc.1
