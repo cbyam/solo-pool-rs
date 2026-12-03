@@ -31,7 +31,9 @@
 //!   longer declined (the rules were loosened between runs).
 //!
 //! When in doubt the pool includes. A transaction that cannot be fetched or
-//! decoded gets no delta, and at a new tip a template that still holds a
+//! decoded gets no delta, nor does one the node refuses a delta for (Core
+//! refuses for a transaction with dust outputs); a template is held at one
+//! tip for at most `MAX_HOLD`, so miners keep getting fresh jobs; and at a new tip a template that still holds a
 //! declined transaction is mined as it is rather than replaced with an empty
 //! block: a declined transaction slipping into a block is acceptable,
 //! keeping payments out is not.
@@ -90,6 +92,20 @@ const IGNORED_AFTER: Duration = Duration::from_secs(7);
 /// see deltas set since.
 pub const REFETCH_AFTER: Duration = Duration::from_millis(6_500);
 
+/// The longest a dirty template is held at one tip. While a template is
+/// held, miners get no new job, and some firmware (Avalon Nano 3 and 3S on
+/// 2025 releases) stops hashing a few minutes after its last job update.
+/// Past this the dirty template is mined as it is, so a declined
+/// transaction that will not leave the template can never freeze the pool.
+/// Long enough for a delta to be set and clear GBT's cache window several
+/// times over, and no longer than the engine's ntime refresh.
+pub const MAX_HOLD: Duration = Duration::from_secs(30);
+
+/// JSON-RPC error code for a node that is still starting
+/// (`RPC_IN_WARMUP`). Every call fails with it, so it is not a refusal of
+/// one transaction.
+const RPC_IN_WARMUP: i32 = -28;
+
 /// No delta calls for this long after a new tip: the template refresh and
 /// block propagation matter most then, and `prioritisetransaction` takes the
 /// node's main lock.
@@ -135,6 +151,19 @@ fn priority_for(knots: bool, fee_delta: i64) -> f64 {
         KNOTS_PRIORITY_DELTA * (fee_delta / POOL_FEE_DELTA) as f64
     } else {
         0.0
+    }
+}
+
+/// Whether a failed `prioritisetransaction` was the node refusing this one
+/// transaction (it answered with an error object, such as Core's -8 for a
+/// transaction with dust outputs), as opposed to the node being unreachable
+/// or still starting, which the next flush retries.
+fn is_refusal(e: &crate::error::PoolError) -> bool {
+    match e {
+        crate::error::PoolError::Rpc(bitcoincore_rpc::Error::JsonRpc(
+            bitcoincore_rpc::jsonrpc::Error::Rpc(r),
+        )) => r.code != RPC_IN_WARMUP,
+        _ => false,
     }
 }
 
@@ -191,6 +220,10 @@ pub struct EnforceSnapshot {
     /// Jobs sent at a new tip from a template that still held declined
     /// transactions: those transactions could be in a block the pool mines.
     pub dirty_tip_jobs_total: u64,
+    /// Declined transactions the node refused a delta for (Core refuses one
+    /// for a transaction with dust outputs). They stay eligible for the
+    /// node's templates, so they can be in a block the pool mines.
+    pub deltas_refused_total: u64,
     /// `deltas_active` split by the rule each transaction broke, largest
     /// first. Deltas adopted from the node after a restart have no recorded
     /// rule and count under "adopted".
@@ -230,6 +263,14 @@ struct State {
     /// Deprioritised transactions found in a template after the cache
     /// window, waiting to be checked against the node's own list.
     suspects: HashSet<Txid>,
+    /// Declined transactions the node refused a delta for. Never queued
+    /// again and never a reason to hold a template. Pruned with `seen`.
+    unenforceable: HashSet<Txid>,
+    /// When the engine first held a template at the current tip, cleared by
+    /// a clean template or a new tip. See `MAX_HOLD`.
+    held_since: Option<Instant>,
+    /// Whether the current `MAX_HOLD` expiry has been logged.
+    hold_expired_logged: bool,
     ignored_rounds: u32,
     last_tip: Option<Instant>,
     sweep_requested: bool,
@@ -238,6 +279,7 @@ struct State {
     delta_ignored_total: u64,
     templates_held_total: u64,
     dirty_tip_jobs_total: u64,
+    deltas_refused_total: u64,
 }
 
 pub struct Enforcer {
@@ -291,6 +333,7 @@ impl Enforcer {
             delta_ignored_total: s.delta_ignored_total,
             templates_held_total: s.templates_held_total,
             dirty_tip_jobs_total: s.dirty_tip_jobs_total,
+            deltas_refused_total: s.deltas_refused_total,
             kept_out_by_rule: kept_out_by_rule(&s),
         }
     }
@@ -304,13 +347,16 @@ impl Enforcer {
     pub fn note_clean_template(&self) {
         let mut s = self.state.lock();
         s.suspects.clear();
+        s.held_since = None;
     }
 
     /// A template fetched at `fetched_at` holds the declined transactions
     /// `roots` (the rule breakers; descendants need no delta of their own).
     /// Queues a delta for each that has none, marks the ones whose delta is
     /// older than the cache window for a check against the node, and says
-    /// what to do with the template. `new_tip`: the template builds on a
+    /// what to do with the template: held at an unchanged tip while a delta
+    /// could still clear it, for at most `MAX_HOLD`, and mined otherwise.
+    /// `new_tip`: the template builds on a
     /// different block than the current job (or there is no job yet).
     pub fn on_dirty_template(
         &self,
@@ -322,9 +368,16 @@ impl Enforcer {
         if matches!(s.status, Some(Status::Refused(_))) {
             return Verdict::Mine;
         }
+        // Whether a delta could still take a declined transaction out of
+        // this template. One the node refused a delta for never leaves it.
+        let mut can_clear = false;
         for (txid, rule) in roots {
             s.seen.insert(*txid);
             s.rule_of.entry(*txid).or_insert(rule);
+            if s.unenforceable.contains(txid) {
+                continue;
+            }
+            can_clear = true;
             match s.deprioritised.get(txid) {
                 None => {
                     s.pending.insert(*txid);
@@ -340,14 +393,35 @@ impl Enforcer {
             }
         }
         if new_tip {
+            s.held_since = None;
             s.dirty_tip_jobs_total += 1;
             metrics::template_dirty_tip_job();
-            Verdict::MineAndRefetch
-        } else {
-            s.templates_held_total += 1;
-            metrics::template_held_back();
-            Verdict::Hold
+            return if can_clear {
+                Verdict::MineAndRefetch
+            } else {
+                Verdict::Mine
+            };
         }
+        if !can_clear {
+            return Verdict::Mine;
+        }
+        let held_since = *s.held_since.get_or_insert(fetched_at);
+        if fetched_at.saturating_duration_since(held_since) >= MAX_HOLD {
+            // Logged once per tip: the next clean template or tip resets it.
+            if !s.hold_expired_logged {
+                info!(
+                    held_secs = MAX_HOLD.as_secs(),
+                    "Template policy (enforce): the template still holds declined \
+                     transactions; mining it as it is so miners get fresh work"
+                );
+            }
+            s.hold_expired_logged = true;
+            return Verdict::Mine;
+        }
+        s.hold_expired_logged = false;
+        s.templates_held_total += 1;
+        metrics::template_held_back();
+        Verdict::Hold
     }
 
     /// Start the policy task. `rawtx` carries raw transactions from the
@@ -624,7 +698,7 @@ impl Enforcer {
             Err(rule) => {
                 s.rule_of.insert(txid, rule.reason());
                 s.release.remove(&txid);
-                if s.deprioritised.contains_key(&txid) {
+                if s.deprioritised.contains_key(&txid) || s.unenforceable.contains(&txid) {
                     false
                 } else {
                     s.pending.insert(txid)
@@ -739,6 +813,20 @@ impl Enforcer {
                     metrics::template_deltas_active(s.deprioritised.len() as u64);
                     debug!(%txid, "Template policy (enforce): deprioritised");
                 }
+                Err(e) if is_refusal(&e) => {
+                    // The node answered for this transaction alone: asking
+                    // again gets the same answer. Include it and go on.
+                    let mut s = self.state.lock();
+                    s.pending.remove(txid);
+                    s.unenforceable.insert(*txid);
+                    s.deltas_refused_total += 1;
+                    metrics::template_delta_refused();
+                    warn!(
+                        %txid,
+                        "Template policy (enforce): the node refused a delta ({e}); \
+                         the transaction stays eligible for its templates"
+                    );
+                }
                 Err(e) => {
                     warn!("Template policy (enforce): prioritisetransaction failed: {e}");
                     return true;
@@ -771,6 +859,7 @@ impl Enforcer {
             let mut s = self.state.lock();
             s.seen.retain(|t| in_mempool.contains(t));
             s.rule_of.retain(|t, _| in_mempool.contains(t));
+            s.unenforceable.retain(|t| in_mempool.contains(t));
             in_mempool
                 .iter()
                 .filter(|t| !s.seen.contains(*t))
@@ -976,6 +1065,200 @@ mod tests {
 
     fn txid(n: u8) -> Txid {
         Txid::from_byte_array([n; 32])
+    }
+
+    /// A stand-in node that answers `prioritisetransaction` with
+    /// `answer(txid)`: None for success, Some((code, message)) for a
+    /// JSON-RPC error. Errors come back as HTTP 500 with the error object in
+    /// the body, as Core sends them. Returns an enforcer pointed at it.
+    fn enforcer_against(answer: fn(&str) -> Option<(i32, &'static str)>) -> Enforcer {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    loop {
+                        let mut len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let lower = line.to_ascii_lowercase();
+                            if let Some(v) = lower.strip_prefix("content-length:") {
+                                len = v.trim().parse().unwrap();
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        reader.read_exact(&mut body).unwrap();
+                        let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let txid = req["params"][0].as_str().unwrap_or_default();
+                        let (status, reply) = match answer(txid) {
+                            None => (
+                                "200 OK",
+                                serde_json::json!({"result": null, "error": null, "id": req["id"]}),
+                            ),
+                            Some((code, message)) => (
+                                "500 Internal Server Error",
+                                serde_json::json!({
+                                    "result": null,
+                                    "error": {"code": code, "message": message},
+                                    "id": req["id"],
+                                }),
+                            ),
+                        };
+                        let reply = reply.to_string();
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            reply.len()
+                        );
+                        if stream.write_all(head.as_bytes()).is_err()
+                            || stream.write_all(reply.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let cfg = crate::config::RpcConfig {
+            url: format!("http://127.0.0.1:{port}"),
+            cookie_path: None,
+            user: Some("u".into()),
+            password: Some("p".into()),
+            timeout_secs: 5,
+        };
+        Enforcer::new(
+            Rules::default(),
+            Arc::new(RpcClient::new(&cfg).unwrap()),
+            PoolStats::new_with_store(None),
+            false,
+        )
+    }
+
+    /// Core 32.1 refuses a delta for a transaction with dust outputs. That
+    /// answer is about one transaction: it is included, never asked about
+    /// again, and the rest of the batch still gets its deltas. (1.1.0
+    /// stopped the batch and retried it four times a second, so the
+    /// transaction never left the template.)
+    #[test]
+    fn a_transaction_the_node_refuses_is_included_and_the_batch_goes_on() {
+        fn answer(asked: &str) -> Option<(i32, &'static str)> {
+            (asked == txid(1).to_string()).then_some((
+                -8,
+                "Priority is not supported for transactions with dust outputs.",
+            ))
+        }
+        let e = enforcer_against(answer);
+        e.state.lock().pending.extend([txid(1), txid(2)]);
+        assert!(!e.set_deltas(&[txid(1), txid(2)]), "the node answered");
+        let s = e.state.lock();
+        assert!(s.pending.is_empty());
+        assert_eq!(s.unenforceable, HashSet::from([txid(1)]));
+        assert!(s.deprioritised.contains_key(&txid(2)), "the batch went on");
+        assert_eq!(s.deltas_refused_total, 1);
+        drop(s);
+        assert_eq!(e.snapshot().deltas_refused_total, 1);
+    }
+
+    /// A node still starting refuses every call; that is retried, not
+    /// taken as a refusal of the transaction.
+    #[test]
+    fn a_node_warming_up_is_retried_not_refused() {
+        fn answer(_: &str) -> Option<(i32, &'static str)> {
+            Some((-28, "Loading block index..."))
+        }
+        let e = enforcer_against(answer);
+        e.state.lock().pending.insert(txid(1));
+        assert!(e.set_deltas(&[txid(1)]), "stop for this tick");
+        let s = e.state.lock();
+        assert_eq!(s.pending, HashSet::from([txid(1)]));
+        assert!(s.unenforceable.is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_node_is_retried_not_refused() {
+        let e = enforcer();
+        e.state.lock().pending.insert(txid(1));
+        assert!(e.set_deltas(&[txid(1)]));
+        let s = e.state.lock();
+        assert_eq!(s.pending, HashSet::from([txid(1)]));
+        assert!(s.unenforceable.is_empty());
+    }
+
+    /// A template whose only declined transactions are ones the node
+    /// refused a delta for cannot be cleared by waiting: it is mined, and
+    /// nothing is queued again.
+    #[test]
+    fn a_template_holding_only_refused_transactions_is_mined() {
+        let e = enforcer();
+        e.state.lock().unenforceable.insert(txid(1));
+        let now = Instant::now();
+        assert_eq!(
+            e.on_dirty_template(&[(txid(1), "datacarrier")], now, false),
+            Verdict::Mine
+        );
+        assert_eq!(
+            e.on_dirty_template(&[(txid(1), "datacarrier")], now, true),
+            Verdict::Mine,
+            "no refetch at a new tip either: it would find the same template"
+        );
+        // One the node may still take a delta for keeps the hold.
+        assert_eq!(
+            e.on_dirty_template(
+                &[(txid(1), "datacarrier"), (txid(2), "tokens-runes")],
+                now,
+                false
+            ),
+            Verdict::Hold
+        );
+        let s = e.state.lock();
+        assert_eq!(s.pending, HashSet::from([txid(2)]));
+        assert_eq!(s.templates_held_total, 1);
+    }
+
+    /// Whatever keeps a template dirty, miners get a fresh job within
+    /// `MAX_HOLD` at one tip. A clean template or a new tip starts the
+    /// clock again.
+    #[test]
+    fn a_hold_ends_after_max_hold() {
+        let e = enforcer();
+        let roots = [(txid(1), "tokens-runes")];
+        let t0 = Instant::now();
+        assert_eq!(e.on_dirty_template(&roots, t0, false), Verdict::Hold);
+        let almost = t0 + MAX_HOLD - Duration::from_millis(1);
+        assert_eq!(e.on_dirty_template(&roots, almost, false), Verdict::Hold);
+        assert_eq!(
+            e.on_dirty_template(&roots, t0 + MAX_HOLD, false),
+            Verdict::Mine
+        );
+        assert_eq!(
+            e.on_dirty_template(&roots, t0 + MAX_HOLD * 2, false),
+            Verdict::Mine,
+            "still mined until something clears it"
+        );
+
+        e.note_clean_template();
+        let t1 = t0 + MAX_HOLD * 3;
+        assert_eq!(e.on_dirty_template(&roots, t1, false), Verdict::Hold);
+        assert_eq!(
+            e.on_dirty_template(&roots, t1 + MAX_HOLD, true),
+            Verdict::MineAndRefetch
+        );
+        let t2 = t1 + MAX_HOLD + Duration::from_secs(1);
+        assert_eq!(
+            e.on_dirty_template(&roots, t2, false),
+            Verdict::Hold,
+            "a new tip starts the clock again"
+        );
     }
 
     #[test]

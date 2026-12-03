@@ -242,7 +242,8 @@ async fn main() -> Result<()> {
                 "[template_policy] mode = \"enforce\" is EXPERIMENTAL: its config keys, \
                  metrics and /stats fields may change in a minor release. Declined \
                  transactions get a fee delta on the node so its templates leave them \
-                 out, and a template that still holds one is not mined"
+                 out. A template that still holds one is held for at most 30 s at \
+                 the same tip, and mined as it is at a new tip"
             );
             Some(Arc::new(TemplateObserver::new(rules, "enforce")))
         }

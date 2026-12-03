@@ -114,6 +114,13 @@ never keep out a payment to do so. Where it cannot be sure, it includes:
   declined transaction (its delta was not set yet), the pool mines that
   template as it is, payments and all, and fetches a clean one a few seconds
   later. Miners always have work, and every job pays your address.
+- When the template at the same block still holds a declined transaction,
+  the pool keeps miners on their current job while the delta takes effect,
+  for at most 30 seconds. After that it mines the template as it is, so
+  miners never go long without a fresh job.
+- A transaction the node refuses a delta for stays eligible for its
+  templates. Bitcoin Core refuses one for a transaction with dust outputs.
+  The dashboard and `/stats` count these as `deltas_refused_total`.
 - If you loosen a rule and restart, transactions the new rules accept lose
   their delta.
 - If the node ignores the deltas, the pool stops enforcing, cancels them and
