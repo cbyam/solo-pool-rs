@@ -820,6 +820,17 @@ bytes means spending a non-standard output).
   have work with every payment in it and a payout; and a fresh
   classification that no longer declines a deprioritised transaction (rules
   loosened between runs) cancels its delta.
+- **Holds are capped, and a refused delta means include** (2026-12-03).
+  On 1.1.0 Core 32.1 refused `prioritisetransaction` for declined
+  transactions with dust outputs (-8, "Priority is not supported for
+  transactions with dust outputs"). The pool treated that as an unreachable
+  node and retried it four times a second, the transaction never left the
+  template, and every same-tip refresh, the 30 s ntime tick included, held
+  it. Miners got no new job until the next block, and Avalon Nano 3 and 3S
+  firmware stopped hashing for up to 31 minutes. Now a node-side refusal of
+  one transaction marks it unenforceable (included, counted, never asked
+  again), and a template is held at one tip for at most 30 s
+  (`MAX_HOLD`) before it is mined as it is, whatever keeps it dirty.
 
 - **Enforce on a node that ignores deltas** (2026-11-29). Stock Knots cannot
   be fixed by the priority delta (gotcha 1, correction), so on Knots or Roots

@@ -151,7 +151,7 @@ pub struct TemplateEngine {
     policy_observer: Option<Arc<TemplateObserver>>,
 
     /// Template policy in enforce mode; None otherwise. With it, a template
-    /// that still holds a declined transaction is not mined (see `refresh`).
+    /// that still holds a declined transaction may be held (see `refresh`).
     enforcer: Option<Arc<Enforcer>>,
 }
 
@@ -399,11 +399,13 @@ impl TemplateEngine {
     /// Fetch a fresh GBT and push it out to all connected sessions.
     ///
     /// In enforce mode a template that still holds a declined transaction is
-    /// not mined at an unchanged tip: the current job stays. At a new tip (or
+    /// held at an unchanged tip while a delta could still clear it: the
+    /// current job stays, for at most `enforce::MAX_HOLD`, after which the
+    /// template is mined as it is so miners get fresh work. At a new tip (or
     /// with no job yet) it is mined as it is, so miners move to the new tip
     /// with every payment in it; a declined transaction slipping into a block
-    /// is acceptable, keeping payments out is not. Either way the engine
-    /// fetches again once GBT's cache window has passed
+    /// is acceptable, keeping payments out is not. After a hold or a dirty
+    /// new tip the engine fetches again once GBT's cache window has passed
     /// (`Refresh::RefetchIn`), and the job that replaces the dirty one goes
     /// out with clean = false: the work on it stays valid on the same tip.
     async fn refresh(&self, clean_jobs: bool) -> Refresh {

@@ -271,6 +271,11 @@ pub fn template_dirty_tip_job() {
     counter!("pool_template_dirty_tip_jobs_total").increment(1);
 }
 
+/// Declined transactions the node refused a delta for.
+pub fn template_delta_refused() {
+    counter!("pool_template_deltas_refused_total").increment(1);
+}
+
 /// 1 once enforce mode has stopped because the node ignores the deltas.
 pub fn template_policy_refused(refused: bool) {
     gauge!("pool_template_policy_refused").set(if refused { 1.0 } else { 0.0 });
@@ -286,6 +291,7 @@ pub fn keep_enforce_series_alive() {
         "pool_template_delta_ignored_total",
         "pool_template_held_total",
         "pool_template_dirty_tip_jobs_total",
+        "pool_template_deltas_refused_total",
     ] {
         counter!(name).increment(0);
     }

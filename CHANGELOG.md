@@ -11,6 +11,27 @@ a new capability bumps the **minor** version, and everything else bumps the
 
 ## [Unreleased]
 
+### Fixed
+- Template policy, enforce mode: miners could be left without a new job
+  until the next block. Bitcoin Core refuses `prioritisetransaction` for a
+  transaction with dust outputs; the pool took that refusal for an
+  unreachable node, retried it about four times a second, and set no delta
+  for the transactions queued behind it, so the template stayed dirty and
+  every refresh at the same tip, the 30 s ntime update included, was held.
+  Avalon Nano 3 and 3S firmware stopped hashing after a few minutes without
+  a job update (up to 31 minutes on the production pool). A transaction the
+  node refuses a delta for is now included and not asked about again, and
+  the rest of the batch goes on. A template is held at one tip for at most
+  30 s, after which it is mined as it is, so miners always get fresh work.
+  New counter `pool_template_deltas_refused_total` and
+  `template_policy.enforce.deltas_refused_total` in `/stats`; the dashboard
+  tile shows refused deltas when there are any.
+- The enforce-mode boot warning said a template holding a declined
+  transaction is never mined; it now describes the hold limit and the
+  new-tip behaviour.
+- `docs/stable-surface.md` listed both template policy modes as
+  unreleased; they shipped in 1.1.0.
+
 ## [1.1.0] - 2026-12-03
 
 Adds template policy (experimental, off by default): observe mode reports

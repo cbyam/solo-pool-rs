@@ -1910,20 +1910,23 @@ function renderPolicy(d) {
     if (x.txs) {
       tplEl.textContent = tplLine + ' · ' + x.txs.toLocaleString() + ' declined';
       tplEl.classList.add('warn');
-      tplEl.title = atHeight + 'The newest template still holds declined transactions, so the pool keeps miners on the previous job and fetches again in a few seconds.';
+      tplEl.title = atHeight + 'The newest template still holds declined transactions. The pool keeps miners on the previous job for up to 30 s while deltas take effect, then mines the template as it is.';
     } else {
       tplEl.textContent = tplLine + ' · clean';
       tplEl.classList.add('ok');
       tplEl.title = atHeight + 'The template being mined holds no transaction the rules decline';
     }
   }
+  const refused = e.deltas_refused_total || 0;
   sinceEl.textContent = e.templates_held_total.toLocaleString() + ' held · '
-    + e.dirty_tip_jobs_total.toLocaleString() + ' mined dirty';
-  sinceEl.title = 'Since the pool started. Held: a template that still held a declined transaction was not mined (miners kept the previous job). '
+    + e.dirty_tip_jobs_total.toLocaleString() + ' mined dirty'
+    + (refused ? ' · ' + refused.toLocaleString() + ' refused' : '');
+  sinceEl.title = 'Since the pool started. Held: a template that still held a declined transaction was not mined (miners kept the previous job, for at most 30 s). '
     + 'Mined dirty: at a new tip, the template still held a declined transaction and was mined as it was, so miners kept working with every payment in it; that transaction could reach a block.\n'
     + 'Deltas set: ' + e.deltas_set_total.toLocaleString()
     + ' · cancelled (left the mempool unmined): ' + e.deltas_cancelled_total.toLocaleString()
-    + ' · ignored by the node: ' + e.delta_ignored_total.toLocaleString();
+    + ' · ignored by the node: ' + e.delta_ignored_total.toLocaleString()
+    + ' · refused by the node (included, for example dust outputs): ' + refused.toLocaleString();
 }
 
 // Stats database health: the pool keeps mining without it, so the only sign
