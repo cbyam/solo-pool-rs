@@ -5,7 +5,7 @@
 # against the builder's glibc, libstdc++ and libsqlite3.
 
 # ── Builder ──────────────────────────────────────────────────────────────────
-FROM rust:1-trixie@sha256:0b0ea86881537b3f645aace7e8e39556289f8787db057317c8d4978548213b9e AS builder
+FROM rust:1-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
 
 # rusqlite links the system SQLite, found through pkg-config. No system libzmq
 # is needed: zmq-sys compiles libzmq from source and links it statically.
