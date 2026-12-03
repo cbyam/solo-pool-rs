@@ -11,6 +11,16 @@ a new capability bumps the **minor** version, and everything else bumps the
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-03
+
+Adds template policy (experimental, off by default): observe mode reports
+which transactions in a template Bitcoin Knots' data-carrier and token rules
+would decline, and enforce mode keeps them out of the blocks the pool mines,
+on any node. Enforce mode ran on the production pool from 2026-11-29 against
+Bitcoin Core 32.1 before release. Nothing promised in
+[`docs/stable-surface.md`](docs/stable-surface.md) changed; with the policy
+off, the pool behaves as 1.0.0 did.
+
 ### Added
 - Template policy, observe mode (experimental). A new optional
   `[template_policy]` section with `mode = "observe"` checks every block
@@ -84,6 +94,11 @@ a new capability bumps the **minor** version, and everything else bumps the
   over a coinbase-maturity rule, describes the post-1.0 versioning rule and
   the workspace lint and test commands; the template policy design records
   what has been built.
+- Dependency updates: `rusqlite` 0.43 (still linked against the system
+  SQLite), `tokio` 1.54.1, `uuid` 1.29.3, `bytes` 1.12.2, `toml` 1.2.3 and
+  `anyhow`, `pin-project-lite` 0.2.19 (0.2.17 was yanked), and the Rust and
+  Debian base images in the Dockerfile moved to newer digests (#183, #186,
+  #195, #196, #197, #198).
 
 ## [1.0.0] - 2026-11-25
 
@@ -1315,7 +1330,8 @@ production soak ends quietly.
 - Dashboard rework: worker rendering and stats mapping fixes; reject rate moved
   into the rejected card; best share keyed by vardiff difficulty.
 
-[Unreleased]: https://github.com/cbyam/solo-pool-rs/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/cbyam/solo-pool-rs/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/cbyam/solo-pool-rs/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/cbyam/solo-pool-rs/compare/v1.0.0-rc.1...v1.0.0
 [1.0.0-rc.1]: https://github.com/cbyam/solo-pool-rs/compare/v0.6.13...v1.0.0-rc.1
 [0.6.13]: https://github.com/cbyam/solo-pool-rs/compare/v0.6.12...v0.6.13
