@@ -96,7 +96,8 @@ off, the pool behaves as 1.0.0 did.
   what has been built.
 - Dependency updates: `rusqlite` 0.43 (still linked against the system
   SQLite), `tokio` 1.54.1, `uuid` 1.29.3, `bytes` 1.12.2, `toml` 1.2.3 and
-  `anyhow`, and the Rust and Debian base images in the Dockerfile moved to
+  `anyhow`, `pin-project-lite` 0.2.19 (0.2.17 was yanked), and the Rust and
+  Debian base images in the Dockerfile moved to
   newer digests (#183, #186, #195, #196, #197, #198).
 
 ## [1.0.0] - 2026-11-25
