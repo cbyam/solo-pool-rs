@@ -11,6 +11,17 @@ a new capability bumps the **minor** version, and everything else bumps the
 
 ## [Unreleased]
 
+### Security
+- serde_json 1.0.154 to 1.0.157 for RUSTSEC-2026-0650 (a crafted JSON line
+  gets past the parser's nesting limit and overflows the stack, which aborts
+  the process), RUSTSEC-2026-0649 and RUSTSEC-2026-0659. The pool parses
+  every Stratum V1 line with serde_json, so 0650 was reachable by a miner in
+  principle, but the line has to be far longer than `max_message_bytes`
+  allows: about 85 kB in a test on a 2 MiB stack, against the 4096 bytes in
+  `config.toml.example`. Only a pool with `max_message_bytes` raised to tens
+  of kilobytes was exposed. The other two advisories need code paths the
+  pool does not have (#204).
+
 ## [1.1.1] - 2026-12-03
 
 Fixes enforce mode leaving miners without a new job until the next block

@@ -424,6 +424,34 @@ mod tests {
         ClientMessage::from_request(&req).expect("known method")
     }
 
+    /// RUSTSEC-2026-0650: with serde_json before 1.0.157, nested
+    /// `$serde_json::private::RawValue` objects got past the parser's depth
+    /// limit of 128 (axum and jsonrpc turn the `raw_value` feature on), and
+    /// a line of enough layers overflowed the stack, which aborts the whole
+    /// process. The line here is far longer than the shipped
+    /// `max_message_bytes`, but that setting has no upper bound, so the
+    /// parser must refuse the line itself.
+    #[test]
+    fn deeply_nested_raw_value_line_is_refused_without_overflowing() {
+        let mut nested = "1".to_string();
+        for _ in 0..120 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let line = format!(r#"{{"id":1,"method":"mining.submit","params":{nested}}}"#);
+
+        // Same stack size as a tokio worker thread, where sessions parse.
+        let parsed = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || StratumRequest::parse(&line).map(|_| ()))
+            .expect("spawn parser thread")
+            .join()
+            .expect("parser thread must not panic");
+        assert!(parsed.is_err(), "nested line should be a parse error");
+    }
+
     #[test]
     fn suggest_difficulty_parses_array_int_and_float() {
         for line in [
