@@ -6,9 +6,7 @@
 #
 # Note what this cannot see. SQLite is linked from the system library
 # (libsqlite3.so), so SQLite fixes arrive through OS updates and never appear
-# here. libzmq is compiled into the binary by zeromq-src and is not a crates.io
-# package, so no advisory feed covers it either. Those two are the parts of the
-# runtime that a green report says nothing about.
+# here. That is the part of the runtime a green report says nothing about.
 
 [graph]
 all-features = false

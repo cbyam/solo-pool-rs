@@ -25,6 +25,15 @@ a new capability bumps the **minor** version, and everything else bumps the
   at boot.
 
 ### Changed
+- ZMQ notifications now use the pure-Rust `zeromq` crate instead of libzmq
+  (through `tmq` and `zmq-sys`). The binary no longer contains C++ code:
+  release tarballs and the Docker image no longer need `libstdc++6`, and the
+  libzmq alignment workaround in `.cargo/config.toml` is gone. "ZMQ listener
+  connected" is now logged only after a real handshake with the node; before,
+  it was logged even when nothing listened on the endpoint. When the endpoint
+  refuses, the first failure is a warning and repeats are logged at debug
+  until a connect succeeds. After a node restart the subscription reconnects
+  by itself.
 - Minimum supported Rust version raised from 1.90 to 1.98.1. `charming`
   0.7.0, the dashboard chart library, requires it (#208). This only affects
   building from source; release binaries and the Docker image are unchanged.

@@ -1,6 +1,6 @@
 /// bitcoin/zmq.rs
 ///
-/// Listens on the Bitcoin Knots ZMQ `hashblock` socket.
+/// Listens on the node's ZMQ `hashblock` socket.
 /// On new block notification, triggers a GBT refresh via the template engine.
 /// Falls back to RPC polling when ZMQ is unavailable or misconfigured.
 use crate::config::ZmqConfig;
@@ -10,8 +10,8 @@ use std::sync::{
     Arc,
 };
 use tokio::sync::watch;
-use tokio_stream::StreamExt;
 use tracing::{debug, info, warn};
+use zeromq::{Socket, SocketRecv, SubSocket};
 
 /// Carries the hash of the newest chain tip either detector has seen, as RPC
 /// display hex. Both detectors publish through [`publish_tip`], which only
@@ -119,11 +119,17 @@ pub async fn start(cfg: &ZmqConfig, rpc: Arc<crate::bitcoin::rpc::RpcClient>) ->
         let tx = tx.clone();
         let zmq_last_seen = Arc::clone(&zmq_last_seen);
         tokio::spawn(async move {
+            let mut quiet = false;
             loop {
-                if let Err(e) =
-                    run_zmq_listener(&endpoint, tx.clone(), Arc::clone(&zmq_last_seen)).await
+                if let Err(e) = run_zmq_listener(
+                    &endpoint,
+                    tx.clone(),
+                    Arc::clone(&zmq_last_seen),
+                    &mut quiet,
+                )
+                .await
                 {
-                    warn!("ZMQ listener failed ({e}); reconnecting in {ZMQ_RECONNECT_SECS}s");
+                    report_failure(&mut quiet, "ZMQ listener", &e);
                 }
                 tokio::time::sleep(tokio::time::Duration::from_secs(ZMQ_RECONNECT_SECS)).await;
                 metrics::zmq_reconnect();
@@ -133,11 +139,11 @@ pub async fn start(cfg: &ZmqConfig, rpc: Arc<crate::bitcoin::rpc::RpcClient>) ->
 
     // Poll safety net, always on.
     //
-    // ZMQ's connect() is lazy: it returns Ok for an endpoint with nothing
-    // listening (wrong port, node without -zmqpubhashblock, firewall) and the
-    // subscription then blocks forever without ever erroring. A fallback gated
-    // on the listener returning Err therefore cannot engage in exactly the case
-    // it exists for. Rather than trying to prove the socket is live, poll
+    // A subscription can be silent without failing: a publisher that accepts
+    // the connection but never sends (a node without -zmqpubhashblock behind
+    // a proxy, a wrong topic), or one that keeps refusing while the listener
+    // retries. A fallback gated on the listener returning Err cannot engage in
+    // exactly the case it exists for. Rather than trying to prove the socket is live, poll
     // unconditionally at a slow cadence and let the watch channel dedupe: the
     // poll only signals when the tip hash actually changes, so when ZMQ is
     // healthy this costs one getbestblockhash per interval and nothing else.
@@ -162,12 +168,11 @@ pub async fn start(cfg: &ZmqConfig, rpc: Arc<crate::bitcoin::rpc::RpcClient>) ->
 pub fn start_rawtx(endpoint: String) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = tokio::sync::mpsc::channel(crate::mining::enforce::RAWTX_QUEUE);
     tokio::spawn(async move {
+        let mut quiet = false;
         loop {
-            match run_rawtx_listener(&endpoint, &tx).await {
+            match run_rawtx_listener(&endpoint, &tx, &mut quiet).await {
                 Ok(()) => return, // the receiver is gone
-                Err(e) => {
-                    warn!("ZMQ rawtx listener failed ({e}); reconnecting in {ZMQ_RECONNECT_SECS}s")
-                }
+                Err(e) => report_failure(&mut quiet, "ZMQ rawtx listener", &e),
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(ZMQ_RECONNECT_SECS)).await;
         }
@@ -175,37 +180,60 @@ pub fn start_rawtx(endpoint: String) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
     rx
 }
 
+/// Log a listener failure. The first one after a successful connect is a
+/// warning; repeats are debug until the next connect succeeds. A node without
+/// a ZMQ publisher would otherwise warn on every retry, and the poll's
+/// "ZMQ never delivered" warning already reports a subscription that is down.
+fn report_failure(quiet: &mut bool, what: &str, e: &anyhow::Error) {
+    if *quiet {
+        debug!("{what} failed again ({e}); retrying in {ZMQ_RECONNECT_SECS}s");
+    } else {
+        warn!("{what} failed ({e}); reconnecting in {ZMQ_RECONNECT_SECS}s");
+        *quiet = true;
+    }
+}
+
+/// Connect a SUB socket to `endpoint` and subscribe to `topic`.
+///
+/// Unlike libzmq, the connect completes the ZMTP handshake before it returns:
+/// with nothing listening it retries for zeromq's connect timeout (30 s) and
+/// then errors, and the caller's loop retries. Once connected, the socket
+/// reconnects by itself when the publisher restarts and re-sends the
+/// subscription.
+async fn subscribe(endpoint: &str, topic: &str) -> anyhow::Result<SubSocket> {
+    let mut sub = SubSocket::new();
+    sub.connect(endpoint).await?;
+    sub.subscribe(topic).await?;
+    Ok(sub)
+}
+
 async fn run_rawtx_listener(
     endpoint: &str,
     tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    quiet: &mut bool,
 ) -> anyhow::Result<()> {
-    let ctx = tmq::Context::new();
-    let mut sub = tmq::subscribe(&ctx)
-        .connect(endpoint)?
-        .subscribe(b"rawtx")?;
+    let mut sub = subscribe(endpoint, "rawtx").await?;
+    *quiet = false;
     info!("ZMQ rawtx listener connected to {endpoint}");
     let mut dropped: u64 = 0;
     loop {
-        match sub.next().await {
-            Some(Ok(mut multipart)) => {
-                // [topic, body, sequence]
-                let _topic = multipart.pop_front();
-                let Some(body) = multipart.pop_front() else {
-                    continue;
-                };
-                match tx.try_send(body.to_vec()) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        dropped += 1;
-                        if dropped.is_power_of_two() {
-                            debug!(dropped, "ZMQ rawtx queue full; dropping messages");
-                        }
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+        let msg = sub
+            .recv()
+            .await
+            .map_err(|e| anyhow::anyhow!("ZMQ receive error: {e}"))?;
+        // [topic, body, sequence]
+        let Some(body) = msg.get(1) else {
+            continue;
+        };
+        match tx.try_send(body.to_vec()) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                dropped += 1;
+                if dropped.is_power_of_two() {
+                    debug!(dropped, "ZMQ rawtx queue full; dropping messages");
                 }
             }
-            Some(Err(e)) => return Err(anyhow::anyhow!("ZMQ receive error: {e}")),
-            None => return Err(anyhow::anyhow!("ZMQ stream closed")),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
         }
     }
 }
@@ -214,40 +242,31 @@ async fn run_zmq_listener(
     endpoint: &str,
     tx: NewBlockSender,
     zmq_last_seen: Arc<AtomicU64>,
+    quiet: &mut bool,
 ) -> anyhow::Result<()> {
-    let ctx = tmq::Context::new();
-    let mut sub = tmq::subscribe(&ctx)
-        .connect(endpoint)?
-        .subscribe(b"hashblock")?;
-
+    let mut sub = subscribe(endpoint, "hashblock").await?;
+    *quiet = false;
     info!("ZMQ listener connected to {endpoint}");
     let mut seq: u64 = 0;
 
     loop {
-        match sub.next().await {
-            Some(Ok(mut multipart)) => {
-                seq += 1;
-                zmq_last_seen.store(now_secs(), Ordering::Relaxed);
-                // [topic, body, sequence]
-                let _topic = multipart.pop_front();
-                match multipart.pop_front().as_deref().and_then(hashblock_hex) {
-                    Some(hash) => {
-                        let new = publish_tip(&tx, &hash);
-                        debug!("ZMQ: hashblock notification #{seq} {hash} (new: {new})");
-                    }
-                    None => {
-                        // Never seen from a real node. Wake the engine anyway:
-                        // its own tip check decides whether the job is clean.
-                        warn!("ZMQ: hashblock notification #{seq} without a 32-byte hash");
-                        tx.send_modify(|_| {});
-                    }
-                }
-            }
-            Some(Err(e)) => {
-                return Err(anyhow::anyhow!("ZMQ receive error: {e}"));
+        let msg = sub
+            .recv()
+            .await
+            .map_err(|e| anyhow::anyhow!("ZMQ receive error: {e}"))?;
+        seq += 1;
+        zmq_last_seen.store(now_secs(), Ordering::Relaxed);
+        // [topic, body, sequence]
+        match msg.get(1).and_then(|body| hashblock_hex(body)) {
+            Some(hash) => {
+                let new = publish_tip(&tx, &hash);
+                debug!("ZMQ: hashblock notification #{seq} {hash} (new: {new})");
             }
             None => {
-                return Err(anyhow::anyhow!("ZMQ stream closed"));
+                // Never seen from a real node. Wake the engine anyway: its
+                // own tip check decides whether the job is clean.
+                warn!("ZMQ: hashblock notification #{seq} without a 32-byte hash");
+                tx.send_modify(|_| {});
             }
         }
     }
@@ -418,5 +437,151 @@ mod tests {
         );
         // A genuinely dead subscription is still caught at any interval.
         assert_eq!(zmq_verdict(900, 1_000, 1_020, slack), ZmqVerdict::Silent);
+    }
+}
+
+/// The listeners against a real in-process publisher, framed as Bitcoin Core
+/// frames its notifications: topic, body, 4-byte little-endian sequence.
+#[cfg(test)]
+mod live {
+    use super::{run_rawtx_listener, run_zmq_listener};
+    use bytes::Bytes;
+    use std::sync::{atomic::AtomicU64, Arc};
+    use std::time::Duration;
+    use tokio::sync::{mpsc, watch};
+    use zeromq::{PubSocket, Socket, SocketSend, ZmqMessage};
+
+    fn free_endpoint() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("tcp://127.0.0.1:{}", l.local_addr().unwrap().port())
+    }
+
+    fn notification(topic: &str, body: &[u8], seq: u32) -> ZmqMessage {
+        ZmqMessage::try_from(vec![
+            Bytes::copy_from_slice(topic.as_bytes()),
+            Bytes::copy_from_slice(body),
+            Bytes::copy_from_slice(&seq.to_le_bytes()),
+        ])
+        .unwrap()
+    }
+
+    async fn bind(endpoint: &str) -> PubSocket {
+        for _ in 0..50 {
+            let mut p = PubSocket::new();
+            if p.bind(endpoint).await.is_ok() {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("could not bind {endpoint}");
+    }
+
+    /// Publish until `delivered` resolves: a SUB socket drops whatever was
+    /// published before its subscription reached the publisher.
+    async fn publish_until<F: std::future::Future<Output = bool>>(
+        p: &mut PubSocket,
+        msg: ZmqMessage,
+        mut delivered: impl FnMut() -> F,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                p.send(msg.clone()).await.unwrap();
+                if delivered().await {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn hashblock_listener_waits_for_a_late_node_and_survives_its_restart() {
+        let endpoint = free_endpoint();
+        let (tx, rx) = watch::channel(String::new());
+        let last_seen = Arc::new(AtomicU64::new(0));
+        {
+            let endpoint = endpoint.clone();
+            let last_seen = Arc::clone(&last_seen);
+            tokio::spawn(async move {
+                let mut quiet = false;
+                loop {
+                    let _ =
+                        run_zmq_listener(&endpoint, tx.clone(), Arc::clone(&last_seen), &mut quiet)
+                            .await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+        }
+        // Delivered once the channel holds this message's hash. Checking the
+        // value, not `changed()`, keeps the restart step honest: a cloned
+        // receiver that never marked anything seen reports a change at once.
+        let published = |rx: &watch::Receiver<String>, hash: [u8; 32]| {
+            let rx = rx.clone();
+            let want = hex::encode(hash);
+            move || {
+                let (rx, want) = (rx.clone(), want.clone());
+                async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    *rx.borrow() == want
+                }
+            }
+        };
+
+        // The pool started first: nothing listens on the endpoint yet.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut node = bind(&endpoint).await;
+        let msg = notification("hashblock", &[0x11; 32], 0);
+        assert!(
+            publish_until(&mut node, msg, published(&rx, [0x11; 32])).await,
+            "no hashblock delivered from a node that came up after the pool"
+        );
+        assert_ne!(last_seen.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // The node restarts on the same endpoint.
+        drop(node);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // A new block after the restart: the old hash would be deduplicated.
+        let mut node = bind(&endpoint).await;
+        let msg = notification("hashblock", &[0x22; 32], 1);
+        assert!(
+            publish_until(&mut node, msg, published(&rx, [0x22; 32])).await,
+            "no hashblock delivered after the node restarted"
+        );
+    }
+
+    #[tokio::test]
+    async fn rawtx_listener_forwards_the_transaction_body() {
+        let endpoint = free_endpoint();
+        let mut node = bind(&endpoint).await;
+        let (tx, rx) = mpsc::channel(16);
+        {
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move {
+                let mut quiet = false;
+                let _ = run_rawtx_listener(&endpoint, &tx, &mut quiet).await;
+            });
+        }
+        let body = vec![0x02, 0x00, 0x00, 0x00, 0xab, 0xcd];
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let got = Arc::new(tokio::sync::Mutex::new(None));
+        let delivered = || {
+            let (rx, got) = (Arc::clone(&rx), Arc::clone(&got));
+            async move {
+                match tokio::time::timeout(Duration::from_millis(200), rx.lock().await.recv()).await
+                {
+                    Ok(Some(b)) => {
+                        *got.lock().await = Some(b);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        };
+        assert!(
+            publish_until(&mut node, notification("rawtx", &body, 7), delivered).await,
+            "no rawtx delivered"
+        );
+        assert_eq!(got.lock().await.as_deref(), Some(&body[..]));
     }
 }
