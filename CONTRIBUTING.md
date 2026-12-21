@@ -32,7 +32,7 @@ SOLO_POOL_LOGGING__LEVEL=debug cargo run -- config.toml
 The log filter comes from `[logging] level` in the config (`RUST_LOG` is not
 read), so the environment override above is the quick way to raise it.
 
-The minimum supported Rust version (MSRV) is **1.90** (edition 2021). A CI job
+The minimum supported Rust version (MSRV) is **1.98.1** (edition 2021). A CI job
 checks the build on exactly that toolchain; keep it in step with
 `rust-version` in `Cargo.toml`.
 
