@@ -47,7 +47,7 @@ jobs:
     # rust-version in Cargo.toml is a promise; build on exactly that toolchain
     # so a dependency bump that raises it fails here instead of on a user's
     # machine. Keep the version below in step with Cargo.toml.
-    name: MSRV (1.90)
+    name: MSRV (1.98.1)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -55,7 +55,7 @@ jobs:
       - name: Install SQLite headers
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
 
-      - uses: dtolnay/rust-toolchain@1.90
+      - uses: dtolnay/rust-toolchain@1.98.1
 
       - uses: Swatinem/rust-cache@v2
 

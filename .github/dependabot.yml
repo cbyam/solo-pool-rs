@@ -52,10 +52,10 @@ updates:
       # #125). It moves when secp256k1 does; drop both entries together.
       - dependency-name: rand
         update-types: ["version-update:semver-minor"]
-      # parking_lot 0.13 (with parking_lot_core 0.10 and lock_api 0.5)
-      # requires rustc 1.95, above the 1.90 MSRV, so the MSRV job fails (#159).
-      # tokio also still takes 0.12, so bumping ours alone builds two copies.
-      # Drop this when rust-version moves to 1.95 or later.
+      # parking_lot 0.13 (with parking_lot_core 0.10 and lock_api 0.5): tokio
+      # still takes 0.12, so bumping ours alone builds two copies. Its rustc
+      # 1.95 requirement (#159) no longer matters since the MSRV is 1.98.1.
+      # Drop this when tokio moves to 0.13.
       - dependency-name: parking_lot
         update-types: ["version-update:semver-minor"]
   - package-ecosystem: github-actions
@@ -65,7 +65,7 @@ updates:
       day: monday
     ignore:
       # dtolnay/rust-toolchain's tag names the Rust toolchain it installs, so
-      # the MSRV job's `@1.90` pins the rust-version from Cargo.toml.
+      # the MSRV job's `@1.98.1` pins the rust-version from Cargo.toml.
       # Dependabot treated the tag as an action version and proposed `@1.120`
       # (#138), a toolchain that does not exist. The other uses are `@stable`
       # and `@nightly`, which it never bumps. Move the MSRV tag by hand

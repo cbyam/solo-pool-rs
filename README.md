@@ -132,7 +132,7 @@ Then open the dashboard at `http://<host>:9090/`.
 
 ## Quick start (from source)
 
-Requires **Rust ≥ 1.90**, a C/C++ toolchain, `pkg-config`, and the SQLite
+Requires **Rust ≥ 1.98.1**, a C/C++ toolchain, `pkg-config`, and the SQLite
 headers (`apt-get install build-essential pkg-config libsqlite3-dev`). libzmq
 is compiled into the binary, so no ZMQ package is needed.
 

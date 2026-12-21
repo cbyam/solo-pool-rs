@@ -25,6 +25,9 @@ a new capability bumps the **minor** version, and everything else bumps the
   at boot.
 
 ### Changed
+- Minimum supported Rust version raised from 1.90 to 1.98.1. `charming`
+  0.7.0, the dashboard chart library, requires it (#208). This only affects
+  building from source; release binaries and the Docker image are unchanged.
 - Dependency update: `serde`, `serde_core` and `serde_derive` 1.0.229 to
   1.0.230. Upstream yanked 1.0.229 because `serde_core` declared support for
   Rust 1.56 while depending on a `serde_derive` that needs Rust 1.71. The
