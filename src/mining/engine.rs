@@ -376,8 +376,15 @@ impl TemplateEngine {
                         warn!("New-block channel closed; stopping template engine");
                         break;
                     }
-                    // New block: full GBT refresh, miners must abandon old work
-                    refetch = refetch_at(self.refresh(true).await);
+                    // New block: full GBT refresh. Not refresh(true): the
+                    // tip check in refresh makes the job clean when the
+                    // prevhash moved, and only then. A signal for a tip the
+                    // current job already has (the poll confirming what ZMQ
+                    // announced, or the poll's first reading at boot) must
+                    // not retire work on it: a clean job marks the earlier
+                    // jobs superseded, and the validator rejects their
+                    // shares as stale before the block check.
+                    refetch = refetch_at(self.refresh(false).await);
                     // Reset the ntime timer so we don't send a redundant notify
                     // right after the block notify
                     ntime_tick.reset();
