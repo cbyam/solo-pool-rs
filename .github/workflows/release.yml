@@ -30,8 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # rusqlite links the system SQLite. libzmq needs no package: zmq-sys
-      # compiles it from source and links it statically.
+      # rusqlite links the system SQLite.
       - name: Install SQLite headers
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
 
@@ -91,6 +90,6 @@ jobs:
             ```
 
             **Binary** — the attached tarballs are dynamically linked Linux
-            builds (x86_64 and aarch64). They need the system SQLite and C++
-            runtime on the host (`apt-get install libsqlite3-0 libstdc++6`,
-            present on most distributions). libzmq is compiled in.
+            builds (x86_64 and aarch64). They need the system SQLite on the
+            host (`apt-get install libsqlite3-0`, present on most
+            distributions).

@@ -31,8 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # rusqlite links the system SQLite. libzmq needs no package: zmq-sys
-      # compiles it from source and links it statically.
+      # rusqlite links the system SQLite.
       - name: Install SQLite headers
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
 

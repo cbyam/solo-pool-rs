@@ -132,9 +132,9 @@ Then open the dashboard at `http://<host>:9090/`.
 
 ## Quick start (from source)
 
-Requires **Rust ≥ 1.98.1**, a C/C++ toolchain, `pkg-config`, and the SQLite
-headers (`apt-get install build-essential pkg-config libsqlite3-dev`). libzmq
-is compiled into the binary, so no ZMQ package is needed.
+Requires **Rust ≥ 1.98.1**, a C toolchain, `pkg-config`, and the SQLite
+headers (`apt-get install build-essential pkg-config libsqlite3-dev`). ZMQ is
+pure Rust, so no ZMQ package is needed.
 
 ```bash
 git clone https://github.com/cbyam/solo-pool-rs
@@ -148,7 +148,7 @@ The only argument is the config path (`--config <path>` also works). With no
 argument the pool reads `config.toml` from the working directory.
 `solo-pool-rs --version` prints the version.
 
-Prebuilt Linux binaries are also attached to each [release](https://github.com/cbyam/solo-pool-rs/releases). They link the system SQLite and C++ runtime (`libsqlite3-0` and `libstdc++6`, present on most distributions).
+Prebuilt Linux binaries are also attached to each [release](https://github.com/cbyam/solo-pool-rs/releases). They link the system SQLite (`libsqlite3-0`, present on most distributions).
 
 ---
 

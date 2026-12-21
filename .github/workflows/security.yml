@@ -9,8 +9,7 @@ name: security
 #
 # Scope limits worth remembering when this reports green: SQLite is linked from
 # the system library, so SQLite fixes arrive through OS updates and never show up
-# here, and libzmq is compiled into the binary by zeromq-src rather than coming
-# from crates.io, so no advisory feed covers it.
+# here.
 
 on:
   schedule:
@@ -81,8 +80,7 @@ jobs:
               'on the allow-list in `deny.toml`.',
               '',
               'Remember what this cannot see: SQLite is linked from the system',
-              'library and libzmq is compiled in from `zeromq-src`, so neither is',
-              'covered by the advisory database.',
+              'library, so it is not covered by the advisory database.',
             ].join('\n');
 
             const existing = await github.rest.issues.listForRepo({

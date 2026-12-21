@@ -60,8 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # rusqlite links the system SQLite. libzmq needs no package: zmq-sys
-      # compiles it from source and links it statically.
+      # rusqlite links the system SQLite.
       - name: Install SQLite headers
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
 
@@ -79,13 +78,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # Build C and C++ with AVX2 code generation. It turned an alignment bug
-      # in libzmq into a segfault at boot (see .cargo/config.toml), so this
-      # keeps the regression covered whatever the runner's default is.
       - name: Run block-acceptance test (release)
-        env:
-          CFLAGS: "-march=x86-64-v3"
-          CXXFLAGS: "-march=x86-64-v3"
         run: cargo test --release --test block_acceptance -- --ignored --nocapture
 
       # The template policy classifier against the node's own policy, under

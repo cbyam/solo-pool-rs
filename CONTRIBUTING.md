@@ -15,9 +15,9 @@ the source is laid out, and how releases are cut.
 
 ## Development setup
 
-You need a Rust toolchain, a C/C++ compiler, `pkg-config`, and the SQLite
-headers. `rusqlite` links the system SQLite; libzmq is compiled from source by
-`zmq-sys` and linked statically, so no ZMQ package is needed.
+You need a Rust toolchain, a C compiler, `pkg-config`, and the SQLite
+headers. `rusqlite` links the system SQLite; ZMQ is the pure-Rust `zeromq`
+crate, so no ZMQ package is needed.
 
 ```bash
 # Debian/Ubuntu

@@ -2,13 +2,12 @@
 # reproducible and a base image update arrives as a reviewable Dependabot PR
 # (see .github/dependabot.yml) rather than silently on the next rebuild. Keep
 # the builder and runtime on the same Debian release: the binary links
-# against the builder's glibc, libstdc++ and libsqlite3.
+# against the builder's glibc and libsqlite3.
 
 # ── Builder ──────────────────────────────────────────────────────────────────
 FROM rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 
-# rusqlite links the system SQLite, found through pkg-config. No system libzmq
-# is needed: zmq-sys compiles libzmq from source and links it statically.
+# rusqlite links the system SQLite, found through pkg-config.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libsqlite3-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -22,8 +21,6 @@ COPY Cargo.toml Cargo.lock ./
 # The pool depends on the policy crate (a workspace member), so it gets a stub
 # here as well and its real source is copied in with the pool's below.
 COPY crates/tx-datacarrier-policy/Cargo.toml ./crates/tx-datacarrier-policy/
-# .cargo/config.toml carries the libzmq alignment defines (see the file).
-COPY .cargo ./.cargo
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && : > src/lib.rs \
     && mkdir crates/tx-datacarrier-policy/src \
     && : > crates/tx-datacarrier-policy/src/lib.rs \
@@ -41,13 +38,10 @@ RUN touch src/main.rs src/lib.rs crates/tx-datacarrier-policy/src/lib.rs \
 # ── Runtime ──────────────────────────────────────────────────────────────────
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
-# Runtime shared libs the binary links: libsqlite3 (rusqlite stats DB) and
-# libstdc++ (the libzmq that zmq-sys builds into the binary is C++). Without
-# either the dynamic linker fails before main(). libzmq itself is not
-# installed: nothing links it, and an unused package still collects
-# advisories.
+# Runtime shared lib the binary links: libsqlite3 (rusqlite stats DB).
+# Without it the dynamic linker fails before main().
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libsqlite3-0 libstdc++6 ca-certificates \
+        libsqlite3-0 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Run as a dedicated unprivileged user — the binary needs no root: the stratum

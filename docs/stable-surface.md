@@ -386,8 +386,7 @@ unlabelled and fixed-reason counters exist from boot at zero.
 - **Docker image** `ghcr.io/cbyam/solo-pool-rs`. Runs as uid and gid 10001,
   home `/home/solo-pool`, working directory `/app`, `/app/data` writable by
   that user, config at `/app/config.toml` by default (the single command
-  argument), ports 3333 and 9090 exposed, SQLite present, libzmq compiled
-  into the binary. Tags: `edge` for every push to main; for each release
+  argument), ports 3333 and 9090 exposed, SQLite present. Tags: `edge` for every push to main; for each release
   `X.Y.Z`, `X.Y`, and `latest`; for a pre-release such as `1.0.0-rc.1`, only
   its own version tag. Platforms `linux/amd64` and `linux/arm64` in one
   manifest.
@@ -398,8 +397,8 @@ unlabelled and fixed-reason counters exist from boot at zero.
   9090, and Stratum on 3333. All of these are covered.
 - **Release tarballs** `solo-pool-rs-<tag>-<target>.tar.gz` for
   `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, each holding the
-  binary, `config.toml.example`, and `README.md`. libzmq is linked
-  statically; the binary needs the host's `libsqlite3-0` and `libstdc++6`.
+  binary, `config.toml.example`, and `README.md`. The binary needs the
+  host's `libsqlite3-0`.
 - **systemd unit** at `packaging/systemd/solo-pool-rs.service`: user
   `solo-pool`, config at `/etc/solo-pool-rs/config.toml`, a writable state
   directory at `/var/lib/solo-pool-rs`, binary at `/usr/local/bin/solo-pool-rs`.

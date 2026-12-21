@@ -32,9 +32,9 @@ sha2 = { version = "0.10", features = ["compress"] }
 # ── Bitcoin Core RPC (supports cookie auth) ────────────────────────────────────
 bitcoincore-rpc = "0.19"
 
-# ── ZMQ for block/tx notifications from Bitcoin Knots ─────────────────────────
-tmq = "0.5"          # async ZMQ bindings on top of tokio (uses libzmq)
-tokio-stream = "0.1" # StreamExt for tmq Subscribe socket
+# ── ZMQ for block/tx notifications from the node ─────────────────────────────
+# Pure-Rust ZeroMQ (ZMTP over TCP, tokio). No libzmq, so no C++ in the build.
+zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
 
 # ── Stratum V2 protocol (SRI crates) ──────────────────────────────────────────
 # Plaintext SV2 (Extended Channel) support. We use binary_sv2 for message
