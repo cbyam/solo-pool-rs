@@ -11,6 +11,19 @@ a new capability bumps the **minor** version, and everything else bumps the
 
 ## [Unreleased]
 
+### Fixed
+- Each new block sent miners two clean jobs about 50 ms apart, because the
+  ZMQ listener and the RPC tip poll both reported it and the engine treated
+  every report as a new tip. Miners flushed their work twice (SV2 miners got
+  two `SetNewPrevHash` messages), the pool called `getblocktemplate` twice,
+  and a share for the first job that arrived after the second was rejected
+  as stale before it was checked against the network target. In that short
+  window a share that solved a block would have been thrown away. The
+  detectors now publish the block hash and only a hash not seen before wakes
+  the engine. A wake-up for a tip the current job already has goes out as a
+  routine job (`clean_jobs = false`), which also removes a second clean job
+  at boot.
+
 ### Changed
 - Dependency update: `serde`, `serde_core` and `serde_derive` 1.0.229 to
   1.0.230. Upstream yanked 1.0.229 because `serde_core` declared support for

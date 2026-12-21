@@ -13,9 +13,34 @@ use tokio::sync::watch;
 use tokio_stream::StreamExt;
 use tracing::{debug, info, warn};
 
-/// Sends a unit signal every time a new block is detected.
-pub type NewBlockSender = watch::Sender<u64>;
-pub type NewBlockReceiver = watch::Receiver<u64>;
+/// Carries the hash of the newest chain tip either detector has seen, as RPC
+/// display hex. Both detectors publish through [`publish_tip`], which only
+/// notifies when the hash is new, so the second detector to see a block does
+/// nothing. Before this, each sent its own counter and every block reached the
+/// engine twice, and the second clean job retired the first one's in-flight
+/// shares as stale before they were checked against the network target.
+pub type NewBlockSender = watch::Sender<String>;
+pub type NewBlockReceiver = watch::Receiver<String>;
+
+/// Publish `hash` as the current tip. Returns whether receivers were notified:
+/// false when the other detector already published the same hash.
+fn publish_tip(tx: &NewBlockSender, hash: &str) -> bool {
+    tx.send_if_modified(|tip| {
+        if tip == hash {
+            false
+        } else {
+            hash.clone_into(tip);
+            true
+        }
+    })
+}
+
+/// The block hash from a ZMQ `hashblock` body, as RPC display hex. The node
+/// publishes it in display byte order, so it compares directly with
+/// `getbestblockhash`.
+fn hashblock_hex(body: &[u8]) -> Option<String> {
+    (body.len() == 32).then(|| hex::encode(body))
+}
 
 /// Backoff before re-subscribing after the ZMQ stream errors or closes.
 const ZMQ_RECONNECT_SECS: u64 = 5;
@@ -78,7 +103,7 @@ fn now_secs() -> u64 {
 /// Start the ZMQ listener (or polling fallback).
 /// Returns a `watch::Receiver` that fires whenever the chain tip advances.
 pub async fn start(cfg: &ZmqConfig, rpc: Arc<crate::bitcoin::rpc::RpcClient>) -> NewBlockReceiver {
-    let (tx, rx) = watch::channel(0u64);
+    let (tx, rx) = watch::channel(String::new());
     let endpoint = cfg.hashblock_endpoint.clone();
     let poll_fallback = cfg.poll_fallback;
     let poll_interval_ms = cfg.poll_interval_ms;
@@ -200,11 +225,23 @@ async fn run_zmq_listener(
 
     loop {
         match sub.next().await {
-            Some(Ok(_multipart)) => {
+            Some(Ok(mut multipart)) => {
                 seq += 1;
                 zmq_last_seen.store(now_secs(), Ordering::Relaxed);
-                debug!("ZMQ: hashblock notification #{seq}");
-                let _ = tx.send(seq);
+                // [topic, body, sequence]
+                let _topic = multipart.pop_front();
+                match multipart.pop_front().as_deref().and_then(hashblock_hex) {
+                    Some(hash) => {
+                        let new = publish_tip(&tx, &hash);
+                        debug!("ZMQ: hashblock notification #{seq} {hash} (new: {new})");
+                    }
+                    None => {
+                        // Never seen from a real node. Wake the engine anyway:
+                        // its own tip check decides whether the job is clean.
+                        warn!("ZMQ: hashblock notification #{seq} without a 32-byte hash");
+                        tx.send_modify(|_| {});
+                    }
+                }
             }
             Some(Err(e)) => {
                 return Err(anyhow::anyhow!("ZMQ receive error: {e}"));
@@ -224,7 +261,6 @@ async fn run_poll_fallback(
 ) {
     info!("Starting RPC tip poll ({}ms interval)", poll_interval_ms);
     let mut last_hash = String::new();
-    let mut seq: u64 = 0;
     let interval = tokio::time::Duration::from_millis(poll_interval_ms);
     // A tip change the poll saw first, awaiting ZMQ's own notification.
     let mut awaiting_zmq: Option<u64> = None;
@@ -266,10 +302,9 @@ async fn run_poll_fallback(
                     if !last_hash.is_empty() && awaiting_zmq.is_none() {
                         awaiting_zmq = Some(now_secs());
                     }
-                    debug!("Poll: new block hash {hash}");
+                    let new = publish_tip(&tx, &hash);
+                    debug!("Poll: new block hash {hash} (new to the engine: {new})");
                     last_hash = hash;
-                    seq += 1;
-                    let _ = tx.send(seq);
                 }
             }
             Ok(Err(e)) => warn!("Poll RPC error: {e}"),
@@ -281,7 +316,37 @@ async fn run_poll_fallback(
 
 #[cfg(test)]
 mod tests {
-    use super::{poll_slack_secs, zmq_verdict, ZmqVerdict, ZMQ_GRACE_SECS};
+    use super::{
+        hashblock_hex, poll_slack_secs, publish_tip, zmq_verdict, ZmqVerdict, ZMQ_GRACE_SECS,
+    };
+
+    const TIP_A: &str = "00000000000000000001b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f607";
+    const TIP_B: &str = "00000000000000000002c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718";
+
+    #[test]
+    fn second_detector_for_the_same_tip_is_silent() {
+        let (tx, mut rx) = tokio::sync::watch::channel(String::new());
+        // ZMQ sees block A first.
+        assert!(publish_tip(&tx, TIP_A));
+        assert!(rx.has_changed().unwrap());
+        rx.mark_unchanged();
+        // The poll confirms A: no second wake-up, so no second clean job.
+        assert!(!publish_tip(&tx, TIP_A));
+        assert!(!rx.has_changed().unwrap());
+        // The next block wakes the engine again.
+        assert!(publish_tip(&tx, TIP_B));
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), TIP_B);
+    }
+
+    #[test]
+    fn hashblock_body_is_display_hex() {
+        // The node publishes the hash in display order: the leading zero
+        // bytes come first, as in getbestblockhash.
+        let body = hex::decode(TIP_A).unwrap();
+        assert_eq!(hashblock_hex(&body).as_deref(), Some(TIP_A));
+        assert_eq!(hashblock_hex(&body[..31]), None);
+    }
 
     /// Slack for the default 1000 ms poll.
     const SLACK: u64 = 2;
