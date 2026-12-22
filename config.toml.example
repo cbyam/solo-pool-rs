@@ -130,14 +130,16 @@ timeout_secs = 10
 [zmq]
 # ZMQ endpoint for the node's hashblock notifications
 # Enable in bitcoin.conf:  zmqpubhashblock=tcp://127.0.0.1:28332
+# For a node on a Unix socket, use ipc:///path/to/socket here.
 hashblock_endpoint = "tcp://127.0.0.1:28332"
 
 # Poll the chain tip over RPC as a safety net alongside ZMQ.
 #
 # This runs continuously rather than only after a ZMQ failure, because a ZMQ
-# subscription cannot be proven live from this side: connect() succeeds even
-# when nothing is listening (wrong port, node without -zmqpubhashblock,
-# firewall) and the socket then stays silent forever. The poll only signals
+# subscription cannot be proven live from this side. An endpoint nobody
+# listens on is logged as a warning and retried, but a connection that works
+# and carries nothing (the port of another publisher, a link that died without
+# closing) looks the same as a quiet node. The poll only signals
 # when the tip hash actually changes, so with healthy ZMQ it costs one
 # getbestblockhash per interval and changes nothing else.
 #

@@ -33,8 +33,11 @@ sha2 = { version = "0.10", features = ["compress"] }
 bitcoincore-rpc = "0.19"
 
 # ── ZMQ for block/tx notifications from the node ─────────────────────────────
-# Pure-Rust ZeroMQ (ZMTP over TCP, tokio). No libzmq, so no C++ in the build.
-zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
+# Pure-Rust ZeroMQ (ZMTP over TCP or a Unix socket, tokio). No libzmq, so no
+# C++ in the build. Without `ipc-transport` an ipc:// endpoint panics the
+# listener task.
+zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport", "ipc-transport"] }
+futures-channel = "0.3" # zeromq hands its socket events over on one of these
 
 # ── Stratum V2 protocol (SRI crates) ──────────────────────────────────────────
 # Plaintext SV2 (Extended Channel) support. We use binary_sv2 for message

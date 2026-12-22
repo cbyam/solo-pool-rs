@@ -9,9 +9,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use tokio::sync::watch;
+use std::time::Duration;
+use tokio::sync::{watch, Notify};
 use tracing::{debug, info, warn};
-use zeromq::{Socket, SocketRecv, SubSocket};
+use zeromq::{Socket, SocketEvent, SocketOptions, SocketRecv, SubSocket, ZmqMessage};
 
 /// Carries the hash of the newest chain tip either detector has seen, as RPC
 /// display hex. Both detectors publish through [`publish_tip`], which only
@@ -35,6 +36,19 @@ fn publish_tip(tx: &NewBlockSender, hash: &str) -> bool {
     })
 }
 
+/// Publish a tip the poll read, replacing `last_hash`. Returns whether ZMQ
+/// still owes a notification for it: only when the poll was first with the
+/// hash. If ZMQ had already published it the subscription works, however late
+/// the poll is (its RPC waits behind a running `getblocktemplate`). The
+/// poll's first reading is the tip at startup, not a missed notification.
+fn poll_saw_tip(tx: &NewBlockSender, last_hash: &mut String, hash: String) -> bool {
+    let new = publish_tip(tx, &hash);
+    debug!("Poll: new block hash {hash} (new to the engine: {new})");
+    let first_reading = last_hash.is_empty();
+    *last_hash = hash;
+    new && !first_reading
+}
+
 /// The block hash from a ZMQ `hashblock` body, as RPC display hex. The node
 /// publishes it in display byte order, so it compares directly with
 /// `getbestblockhash`.
@@ -42,8 +56,15 @@ fn hashblock_hex(body: &[u8]) -> Option<String> {
     (body.len() == 32).then(|| hex::encode(body))
 }
 
-/// Backoff before re-subscribing after the ZMQ stream errors or closes.
-const ZMQ_RECONNECT_SECS: u64 = 5;
+/// Pause before re-subscribing after the ZMQ stream errors or closes.
+const ZMQ_RECONNECT_SECS: u64 = 1;
+
+/// Limit on one connect, ZMTP handshake included. While nothing listens the
+/// crate retries inside this limit with a growing delay, so together with
+/// `ZMQ_RECONNECT_SECS` it bounds how long after the node comes back the pool
+/// is still unsubscribed: about three seconds. It also bounds a peer that
+/// accepts the connection and then never sends its greeting.
+const ZMQ_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long after the poll notices a new tip the subscription gets to deliver
 /// its own notification before the poll declares it silent. The hashblock
@@ -62,8 +83,28 @@ enum ZmqVerdict {
     Delivered,
     /// Still inside the grace period; keep watching.
     Pending,
+    /// The subscription was down or being re-established when the tip changed
+    /// (the node restarted, say) and is up now. The listener logged the
+    /// disconnect; there is nothing wrong with the configuration.
+    Reconnected,
     /// The grace period passed with no ZMQ message.
     Silent,
+}
+
+/// What the hashblock listener and the poll share. The stamps are wall-clock
+/// seconds.
+#[derive(Default)]
+struct ZmqHealth {
+    /// The last hashblock message; 0 until one arrives. The poll uses it to
+    /// tell "ZMQ delivered and I am confirming" from "ZMQ is silently dead
+    /// and I am the only thing noticing blocks".
+    last_seen: AtomicU64,
+    /// When the live subscription was set up; 0 while there is none.
+    connected_at: AtomicU64,
+    /// Tells the listener to drop its socket and subscribe again. The poll
+    /// fires it at a `Silent` verdict: a half-open connection never reports
+    /// an error, so nothing else would end it.
+    resubscribe: Notify,
 }
 
 /// How far before the poll's observation a ZMQ message still counts as being
@@ -80,16 +121,27 @@ fn poll_slack_secs(poll_interval_ms: u64) -> u64 {
     poll_interval_ms.div_ceil(1_000) + 1
 }
 
-fn zmq_verdict(zmq_last_seen: u64, observed_at: u64, now: u64, slack: u64) -> ZmqVerdict {
+fn zmq_verdict(
+    zmq_last_seen: u64,
+    connected_at: u64,
+    observed_at: u64,
+    now: u64,
+    slack: u64,
+) -> ZmqVerdict {
     // A message stamped up to `slack` seconds before the poll's observation is
     // the notification for this tip change, not a stale one: the poll cannot
     // notice a block sooner than ZMQ can announce it.
     if zmq_last_seen + slack >= observed_at {
         ZmqVerdict::Delivered
-    } else if now.saturating_sub(observed_at) > ZMQ_GRACE_SECS {
-        ZmqVerdict::Silent
-    } else {
+    } else if now.saturating_sub(observed_at) <= ZMQ_GRACE_SECS {
         ZmqVerdict::Pending
+    } else if connected_at != 0 && connected_at + slack >= observed_at {
+        // Same slack: the block may have connected up to one poll interval
+        // before the poll saw it, so a subscription this young can have
+        // missed it.
+        ZmqVerdict::Reconnected
+    } else {
+        ZmqVerdict::Silent
     }
 }
 
@@ -108,30 +160,22 @@ pub async fn start(cfg: &ZmqConfig, rpc: Arc<crate::bitcoin::rpc::RpcClient>) ->
     let poll_fallback = cfg.poll_fallback;
     let poll_interval_ms = cfg.poll_interval_ms;
 
-    // Wall-clock second of the last ZMQ hashblock message; 0 until one arrives.
-    // The poll uses it to tell "ZMQ delivered and I am confirming" from "ZMQ is
-    // silently dead and I am the only thing noticing blocks".
-    let zmq_last_seen = Arc::new(AtomicU64::new(0));
+    let health = Arc::new(ZmqHealth::default());
 
     // ZMQ listener, with reconnect. A transient receive error must not retire
     // ZMQ for the process lifetime.
     {
         let tx = tx.clone();
-        let zmq_last_seen = Arc::clone(&zmq_last_seen);
+        let health = Arc::clone(&health);
         tokio::spawn(async move {
             let mut quiet = false;
             loop {
-                if let Err(e) = run_zmq_listener(
-                    &endpoint,
-                    tx.clone(),
-                    Arc::clone(&zmq_last_seen),
-                    &mut quiet,
-                )
-                .await
-                {
+                let ended = run_zmq_listener(&endpoint, &tx, &health, &mut quiet).await;
+                health.connected_at.store(0, Ordering::Relaxed);
+                if let Err(e) = ended {
                     report_failure(&mut quiet, "ZMQ listener", &e);
                 }
-                tokio::time::sleep(tokio::time::Duration::from_secs(ZMQ_RECONNECT_SECS)).await;
+                tokio::time::sleep(Duration::from_secs(ZMQ_RECONNECT_SECS)).await;
                 metrics::zmq_reconnect();
             }
         });
@@ -148,7 +192,7 @@ pub async fn start(cfg: &ZmqConfig, rpc: Arc<crate::bitcoin::rpc::RpcClient>) ->
     // poll only signals when the tip hash actually changes, so when ZMQ is
     // healthy this costs one getbestblockhash per interval and nothing else.
     if poll_fallback {
-        tokio::spawn(run_poll_fallback(rpc, poll_interval_ms, tx, zmq_last_seen));
+        tokio::spawn(run_poll_fallback(rpc, poll_interval_ms, tx, health));
     } else {
         warn!(
             "[zmq] poll_fallback is disabled — a silently dead ZMQ subscription \
@@ -174,7 +218,7 @@ pub fn start_rawtx(endpoint: String) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
                 Ok(()) => return, // the receiver is gone
                 Err(e) => report_failure(&mut quiet, "ZMQ rawtx listener", &e),
             }
-            tokio::time::sleep(tokio::time::Duration::from_secs(ZMQ_RECONNECT_SECS)).await;
+            tokio::time::sleep(Duration::from_secs(ZMQ_RECONNECT_SECS)).await;
         }
     });
     rx
@@ -193,18 +237,52 @@ fn report_failure(quiet: &mut bool, what: &str, e: &anyhow::Error) {
     }
 }
 
-/// Connect a SUB socket to `endpoint` and subscribe to `topic`.
+/// A connected SUB socket with one subscription, good for one connection.
 ///
-/// Unlike libzmq, the connect completes the ZMTP handshake before it returns:
-/// with nothing listening it retries for zeromq's connect timeout (30 s) and
-/// then errors, and the caller's loop retries. Once connected, the socket
-/// reconnects by itself when the publisher restarts and re-sends the
-/// subscription.
-async fn subscribe(endpoint: &str, topic: &str) -> anyhow::Result<SubSocket> {
-    let mut sub = SubSocket::new();
-    sub.connect(endpoint).await?;
-    sub.subscribe(topic).await?;
-    Ok(sub)
+/// The crate would reconnect by itself, but its retry delay grows to 30 s (a
+/// node back from a restart stays unheard that long) and its reconnect has no
+/// handshake timeout, so one peer that accepts and says nothing ends it for
+/// good, with `recv` waiting forever. So a disconnect is an error here, the
+/// caller drops the socket (which stops the crate's reconnect task) and its
+/// loop subscribes again.
+struct Subscription {
+    sub: SubSocket,
+    events: futures_channel::mpsc::Receiver<SocketEvent>,
+}
+
+impl Subscription {
+    /// Connect to `endpoint` and subscribe to `topic`. The connect completes
+    /// the ZMTP handshake before it returns; with nothing listening it errors
+    /// after `ZMQ_CONNECT_TIMEOUT`.
+    async fn open(endpoint: &str, topic: &str) -> anyhow::Result<Self> {
+        let mut options = SocketOptions::default();
+        options.connect_timeout(ZMQ_CONNECT_TIMEOUT);
+        let mut sub = SubSocket::with_options(options);
+        // Before the connect, so no disconnect can be missed.
+        let events = sub.monitor();
+        sub.connect(endpoint).await?;
+        sub.subscribe(topic).await?;
+        Ok(Self { sub, events })
+    }
+
+    /// The next message, or an error once the publisher is gone.
+    async fn recv(&mut self) -> anyhow::Result<ZmqMessage> {
+        let Self { sub, events } = self;
+        let disconnected = async {
+            loop {
+                match events.recv().await {
+                    Ok(SocketEvent::Disconnected(_)) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        };
+        tokio::select! {
+            // Messages first: what arrived before the disconnect still counts.
+            biased;
+            msg = sub.recv() => msg.map_err(|e| anyhow::anyhow!("ZMQ receive error: {e}")),
+            () = disconnected => Err(anyhow::anyhow!("the publisher disconnected")),
+        }
+    }
 }
 
 async fn run_rawtx_listener(
@@ -212,15 +290,12 @@ async fn run_rawtx_listener(
     tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     quiet: &mut bool,
 ) -> anyhow::Result<()> {
-    let mut sub = subscribe(endpoint, "rawtx").await?;
+    let mut sub = Subscription::open(endpoint, "rawtx").await?;
     *quiet = false;
     info!("ZMQ rawtx listener connected to {endpoint}");
     let mut dropped: u64 = 0;
     loop {
-        let msg = sub
-            .recv()
-            .await
-            .map_err(|e| anyhow::anyhow!("ZMQ receive error: {e}"))?;
+        let msg = sub.recv().await?;
         // [topic, body, sequence]
         let Some(body) = msg.get(1) else {
             continue;
@@ -240,26 +315,29 @@ async fn run_rawtx_listener(
 
 async fn run_zmq_listener(
     endpoint: &str,
-    tx: NewBlockSender,
-    zmq_last_seen: Arc<AtomicU64>,
+    tx: &NewBlockSender,
+    health: &ZmqHealth,
     quiet: &mut bool,
 ) -> anyhow::Result<()> {
-    let mut sub = subscribe(endpoint, "hashblock").await?;
+    let mut sub = Subscription::open(endpoint, "hashblock").await?;
+    health.connected_at.store(now_secs(), Ordering::Relaxed);
     *quiet = false;
     info!("ZMQ listener connected to {endpoint}");
     let mut seq: u64 = 0;
 
     loop {
-        let msg = sub
-            .recv()
-            .await
-            .map_err(|e| anyhow::anyhow!("ZMQ receive error: {e}"))?;
+        let msg = tokio::select! {
+            msg = sub.recv() => msg?,
+            () = health.resubscribe.notified() => {
+                anyhow::bail!("connected, but a new block was not announced")
+            }
+        };
         seq += 1;
-        zmq_last_seen.store(now_secs(), Ordering::Relaxed);
+        health.last_seen.store(now_secs(), Ordering::Relaxed);
         // [topic, body, sequence]
         match msg.get(1).and_then(|body| hashblock_hex(body)) {
             Some(hash) => {
-                let new = publish_tip(&tx, &hash);
+                let new = publish_tip(tx, &hash);
                 debug!("ZMQ: hashblock notification #{seq} {hash} (new: {new})");
             }
             None => {
@@ -276,27 +354,35 @@ async fn run_poll_fallback(
     rpc: Arc<crate::bitcoin::rpc::RpcClient>,
     poll_interval_ms: u64,
     tx: NewBlockSender,
-    zmq_last_seen: Arc<AtomicU64>,
+    health: Arc<ZmqHealth>,
 ) {
     info!("Starting RPC tip poll ({}ms interval)", poll_interval_ms);
     let mut last_hash = String::new();
-    let interval = tokio::time::Duration::from_millis(poll_interval_ms);
+    let interval = Duration::from_millis(poll_interval_ms);
     // A tip change the poll saw first, awaiting ZMQ's own notification.
     let mut awaiting_zmq: Option<u64> = None;
 
     loop {
         if let Some(observed_at) = awaiting_zmq {
             match zmq_verdict(
-                zmq_last_seen.load(Ordering::Relaxed),
+                health.last_seen.load(Ordering::Relaxed),
+                health.connected_at.load(Ordering::Relaxed),
                 observed_at,
                 now_secs(),
                 poll_slack_secs(poll_interval_ms),
             ) {
                 ZmqVerdict::Pending => {}
                 ZmqVerdict::Delivered => awaiting_zmq = None,
+                ZmqVerdict::Reconnected => {
+                    awaiting_zmq = None;
+                    debug!("Tip changed while the ZMQ subscription was down; the poll covered it");
+                }
                 ZmqVerdict::Silent => {
                     awaiting_zmq = None;
                     metrics::rpc_fallback_used();
+                    if health.connected_at.load(Ordering::Relaxed) != 0 {
+                        health.resubscribe.notify_one();
+                    }
                     warn!(
                         "Tip changed {ZMQ_GRACE_SECS}s ago and ZMQ never delivered it — the \
                          hashblock subscription is not delivering. Check \
@@ -312,18 +398,13 @@ async fn run_poll_fallback(
         match tokio::task::spawn_blocking(move || rpc.best_block_hash()).await {
             Ok(Ok(hash)) => {
                 if hash != last_hash {
-                    // Skip the first observation: that is the poll learning the
-                    // current tip at startup, not a missed notification. For
-                    // every later change, give ZMQ a grace period to deliver
-                    // before concluding anything; the verdict is taken at the
-                    // top of the loop. The signal below goes out regardless,
-                    // so a lagging or dead subscription costs no job latency.
-                    if !last_hash.is_empty() && awaiting_zmq.is_none() {
+                    // Give ZMQ a grace period to deliver before concluding
+                    // anything; the verdict is taken at the top of the loop.
+                    // The engine is signalled regardless, so a lagging or dead
+                    // subscription costs no job latency.
+                    if poll_saw_tip(&tx, &mut last_hash, hash) && awaiting_zmq.is_none() {
                         awaiting_zmq = Some(now_secs());
                     }
-                    let new = publish_tip(&tx, &hash);
-                    debug!("Poll: new block hash {hash} (new to the engine: {new})");
-                    last_hash = hash;
                 }
             }
             Ok(Err(e)) => warn!("Poll RPC error: {e}"),
@@ -336,7 +417,8 @@ async fn run_poll_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        hashblock_hex, poll_slack_secs, publish_tip, zmq_verdict, ZmqVerdict, ZMQ_GRACE_SECS,
+        hashblock_hex, poll_saw_tip, poll_slack_secs, publish_tip, zmq_verdict, ZmqVerdict,
+        ZMQ_GRACE_SECS,
     };
 
     const TIP_A: &str = "00000000000000000001b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f607";
@@ -359,6 +441,23 @@ mod tests {
     }
 
     #[test]
+    fn a_late_poll_does_not_doubt_a_block_zmq_announced() {
+        let (tx, _rx) = tokio::sync::watch::channel(String::new());
+        let mut last = String::new();
+        assert!(
+            !poll_saw_tip(&tx, &mut last, TIP_A.into()),
+            "the tip at startup is not a missed notification"
+        );
+        // ZMQ announces B. The poll, stuck behind a slow RPC, sees it later,
+        // however many seconds later.
+        assert!(publish_tip(&tx, TIP_B));
+        assert!(!poll_saw_tip(&tx, &mut last, TIP_B.into()));
+        // The poll is first with the next tip: now ZMQ has to show up.
+        assert!(poll_saw_tip(&tx, &mut last, TIP_A.into()));
+        assert_eq!(last, TIP_A);
+    }
+
+    #[test]
     fn hashblock_body_is_display_hex() {
         // The node publishes the hash in display order: the leading zero
         // bytes come first, as in getbestblockhash.
@@ -367,6 +466,9 @@ mod tests {
         assert_eq!(hashblock_hex(&body[..31]), None);
     }
 
+    /// A subscription set up long before any tip change below.
+    const UP: u64 = 100;
+
     /// Slack for the default 1000 ms poll.
     const SLACK: u64 = 2;
 
@@ -374,16 +476,19 @@ mod tests {
     fn zmq_beating_the_poll_is_delivered() {
         // Same second, whichever came first.
         assert_eq!(
-            zmq_verdict(1_000, 1_000, 1_000, SLACK),
+            zmq_verdict(1_000, UP, 1_000, 1_000, SLACK),
             ZmqVerdict::Delivered
         );
         // The block connected at t=999.9: ZMQ stamped 999, the poll's next tick
         // noticed at t=1000.1 and stamped 1000. ZMQ delivered *first*, so this
         // is the subscription working, not failing. Asserting Pending here is
         // what made the warning fire on roughly half of all blocks.
-        assert_eq!(zmq_verdict(999, 1_000, 1_000, SLACK), ZmqVerdict::Delivered);
         assert_eq!(
-            zmq_verdict(999, 1_000, 1_000 + ZMQ_GRACE_SECS + 1, SLACK),
+            zmq_verdict(999, UP, 1_000, 1_000, SLACK),
+            ZmqVerdict::Delivered
+        );
+        assert_eq!(
+            zmq_verdict(999, UP, 1_000, 1_000 + ZMQ_GRACE_SECS + 1, SLACK),
             ZmqVerdict::Delivered,
             "and it stays delivered once the grace has elapsed"
         );
@@ -393,9 +498,12 @@ mod tests {
     fn zmq_lagging_the_poll_inside_the_grace_is_delivered() {
         // The poll won the race at t=1000; ZMQ delivered at t=1003. Before it
         // did, the verdict must stay pending, never silent.
-        assert_eq!(zmq_verdict(400, 1_000, 1_002, SLACK), ZmqVerdict::Pending);
         assert_eq!(
-            zmq_verdict(1_003, 1_000, 1_004, SLACK),
+            zmq_verdict(400, UP, 1_000, 1_002, SLACK),
+            ZmqVerdict::Pending
+        );
+        assert_eq!(
+            zmq_verdict(1_003, UP, 1_000, 1_004, SLACK),
             ZmqVerdict::Delivered
         );
     }
@@ -404,17 +512,44 @@ mod tests {
     fn no_zmq_message_after_the_grace_is_silent() {
         let observed = 1_000;
         assert_eq!(
-            zmq_verdict(400, observed, observed + ZMQ_GRACE_SECS, SLACK),
+            zmq_verdict(400, UP, observed, observed + ZMQ_GRACE_SECS, SLACK),
             ZmqVerdict::Pending,
             "the boundary second is still inside the grace"
         );
         assert_eq!(
-            zmq_verdict(400, observed, observed + ZMQ_GRACE_SECS + 1, SLACK),
+            zmq_verdict(400, UP, observed, observed + ZMQ_GRACE_SECS + 1, SLACK),
             ZmqVerdict::Silent
         );
         // Never delivered at all since boot (last_seen 0) is the same case.
         assert_eq!(
-            zmq_verdict(0, observed, observed + ZMQ_GRACE_SECS + 1, SLACK),
+            zmq_verdict(0, UP, observed, observed + ZMQ_GRACE_SECS + 1, SLACK),
+            ZmqVerdict::Silent
+        );
+    }
+
+    #[test]
+    fn a_block_missed_while_reconnecting_is_not_silence() {
+        let observed = 1_000;
+        let late = observed + ZMQ_GRACE_SECS + 1;
+        // The node restarted: the poll saw the block, the subscription came
+        // back three seconds later. Nothing is misconfigured.
+        assert_eq!(
+            zmq_verdict(400, 1_003, observed, late, SLACK),
+            ZmqVerdict::Reconnected
+        );
+        // Back just before the poll noticed: the block may predate it.
+        assert_eq!(
+            zmq_verdict(400, 999, observed, late, SLACK),
+            ZmqVerdict::Reconnected
+        );
+        // Up well before the block, and quiet: that is a dead subscription.
+        assert_eq!(
+            zmq_verdict(400, 997, observed, late, SLACK),
+            ZmqVerdict::Silent
+        );
+        // Still down after the grace: the operator should hear about it.
+        assert_eq!(
+            zmq_verdict(400, 0, observed, late, SLACK),
             ZmqVerdict::Silent
         );
     }
@@ -431,12 +566,15 @@ mod tests {
 
         let slack = poll_slack_secs(5_000);
         assert_eq!(
-            zmq_verdict(995, 1_000, 1_020, slack),
+            zmq_verdict(995, UP, 1_000, 1_020, slack),
             ZmqVerdict::Delivered,
             "ZMQ spoke one poll interval before the poll noticed"
         );
         // A genuinely dead subscription is still caught at any interval.
-        assert_eq!(zmq_verdict(900, 1_000, 1_020, slack), ZmqVerdict::Silent);
+        assert_eq!(
+            zmq_verdict(900, UP, 1_000, 1_020, slack),
+            ZmqVerdict::Silent
+        );
     }
 }
 
@@ -444,10 +582,10 @@ mod tests {
 /// frames its notifications: topic, body, 4-byte little-endian sequence.
 #[cfg(test)]
 mod live {
-    use super::{run_rawtx_listener, run_zmq_listener};
+    use super::{run_rawtx_listener, run_zmq_listener, Subscription, ZmqHealth};
     use bytes::Bytes;
-    use std::sync::{atomic::AtomicU64, Arc};
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use tokio::sync::{mpsc, watch};
     use zeromq::{PubSocket, Socket, SocketSend, ZmqMessage};
 
@@ -499,16 +637,14 @@ mod live {
     async fn hashblock_listener_waits_for_a_late_node_and_survives_its_restart() {
         let endpoint = free_endpoint();
         let (tx, rx) = watch::channel(String::new());
-        let last_seen = Arc::new(AtomicU64::new(0));
+        let health = Arc::new(ZmqHealth::default());
         {
             let endpoint = endpoint.clone();
-            let last_seen = Arc::clone(&last_seen);
+            let health = Arc::clone(&health);
             tokio::spawn(async move {
                 let mut quiet = false;
                 loop {
-                    let _ =
-                        run_zmq_listener(&endpoint, tx.clone(), Arc::clone(&last_seen), &mut quiet)
-                            .await;
+                    let _ = run_zmq_listener(&endpoint, &tx, &health, &mut quiet).await;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             });
@@ -536,7 +672,10 @@ mod live {
             publish_until(&mut node, msg, published(&rx, [0x11; 32])).await,
             "no hashblock delivered from a node that came up after the pool"
         );
-        assert_ne!(last_seen.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_ne!(
+            health.last_seen.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
 
         // The node restarts on the same endpoint.
         drop(node);
@@ -548,6 +687,94 @@ mod live {
             publish_until(&mut node, msg, published(&rx, [0x22; 32])).await,
             "no hashblock delivered after the node restarted"
         );
+    }
+
+    /// Publish until `sub` gets a message, and return it.
+    async fn first_message(node: &mut PubSocket, sub: &mut Subscription) -> ZmqMessage {
+        let msg = notification("hashblock", &[0x33; 32], 0);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                node.send(msg.clone()).await.unwrap();
+                if let Ok(m) = tokio::time::timeout(Duration::from_millis(200), sub.recv()).await {
+                    return m.unwrap();
+                }
+            }
+        })
+        .await
+        .expect("nothing delivered")
+    }
+
+    /// A disconnect ends the subscription, so the pool's loop reconnects at
+    /// its own pace instead of the crate's, whose delay grows to 30 s.
+    #[tokio::test]
+    async fn a_lost_publisher_is_an_error_at_once() {
+        let endpoint = free_endpoint();
+        let mut node = bind(&endpoint).await;
+        let mut sub = Subscription::open(&endpoint, "hashblock").await.unwrap();
+        // One delivery first: a publisher dropped before it has registered
+        // the subscriber leaves the connection open.
+        first_message(&mut node, &mut sub).await;
+        drop(node);
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // A second copy of the message may still be in flight.
+                if let Err(e) = sub.recv().await {
+                    return e.to_string();
+                }
+            }
+        })
+        .await
+        .expect("the disconnect went unnoticed");
+        assert!(err.contains("disconnected"), "{err}");
+    }
+
+    /// A proxy whose backend is down accepts and then says nothing.
+    #[tokio::test]
+    async fn a_peer_that_never_greets_does_not_hold_the_listener() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("tcp://{}", silent.local_addr().unwrap());
+        let started = Instant::now();
+        let opened = tokio::time::timeout(
+            super::ZMQ_CONNECT_TIMEOUT * 2,
+            Subscription::open(&endpoint, "hashblock"),
+        )
+        .await
+        .expect("the handshake has no time limit");
+        assert!(opened.is_err());
+        assert!(started.elapsed() >= super::ZMQ_CONNECT_TIMEOUT);
+    }
+
+    /// A half-open connection never errors; the poll's request ends it.
+    #[tokio::test]
+    async fn the_poll_can_make_a_silent_listener_resubscribe() {
+        let endpoint = free_endpoint();
+        let _node = bind(&endpoint).await;
+        let (tx, _rx) = watch::channel(String::new());
+        let health = ZmqHealth::default();
+        health.resubscribe.notify_one();
+        let mut quiet = false;
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_zmq_listener(&endpoint, &tx, &health, &mut quiet),
+        )
+        .await
+        .expect("the listener ignored the request");
+        assert!(ended.is_err());
+        assert!(!quiet, "it did connect first");
+    }
+
+    /// libzmq accepted ipc:// endpoints, so 1.x has to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_endpoints_work() {
+        let path = std::env::temp_dir().join(format!("solo-pool-zmq-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let endpoint = format!("ipc://{}", path.display());
+        let mut node = bind(&endpoint).await;
+        let mut sub = Subscription::open(&endpoint, "hashblock").await.unwrap();
+        let got = first_message(&mut node, &mut sub).await;
+        assert_eq!(got.get(1).unwrap().as_ref(), [0x33; 32]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
