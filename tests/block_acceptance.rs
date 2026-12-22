@@ -851,6 +851,10 @@ fn pool_block_is_accepted_by_node() {
             !reseeded.exists(),
             "replayed block must leave the top level"
         );
+        assert!(
+            pool_log(&cfg_path).contains("is on the node's best chain"),
+            "the replayed block was not counted"
+        );
         eprintln!("✅ archived block replayed on restart and confirmed by node");
         drop(pool);
     }

@@ -117,6 +117,22 @@ fn effective_timeout_secs(configured: u64) -> u64 {
     }
 }
 
+/// How far the best chain must be past a block's height before a block that is
+/// not on it counts as lost.
+const LOST_AT_DEPTH: u64 = 6;
+
+/// See `RpcClient::block_fate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockFate {
+    OnBestChain,
+    /// Not on the best chain, but it may still get there: the node has not
+    /// connected the blocks before it, or another block at the same height is
+    /// only slightly ahead.
+    Undecided,
+    /// The best chain has left it behind.
+    Lost,
+}
+
 impl RpcClient {
     pub fn new(cfg: &RpcConfig) -> Result<Self> {
         // Normalise once so the cookie-rotation rebuild reuses the same value
@@ -283,6 +299,31 @@ impl RpcClient {
                 "unexpected submitblock response: {result}"
             ))),
         }
+    }
+
+    /// What became of a block the node has, at `height`. `submit_block`
+    /// answers `Ok` for a valid block that is not on the best chain as well,
+    /// and the submit answer cannot tell the two apart once it says
+    /// "duplicate".
+    pub fn block_fate(&self, hash_hex: &str, height: u64) -> Result<BlockFate, PoolError> {
+        let header: Value = self.call_with_refresh(|c| {
+            c.call("getblockheader", &[json!(hash_hex)])
+                .map_err(PoolError::Rpc)
+        })?;
+        // -1 for a block that is not on the best chain.
+        let confirmations = header
+            .get("confirmations")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| PoolError::Other(anyhow!("getblockheader without confirmations")))?;
+        if confirmations > 0 {
+            return Ok(BlockFate::OnBestChain);
+        }
+        let tip = self.call_with_refresh(|c| c.get_block_count().map_err(PoolError::Rpc))?;
+        Ok(if tip >= height + LOST_AT_DEPTH {
+            BlockFate::Lost
+        } else {
+            BlockFate::Undecided
+        })
     }
 
     pub fn best_block_hash(&self) -> Result<String, PoolError> {

@@ -68,8 +68,9 @@ shows "recovered" with the age of the last fault for a day.
 
 The stats database (`[metrics] stats_db_path`) failed to open at startup, or
 a write to it failed. The pool keeps mining without it. What is at risk is
-the found-block list, the current round and the best shares, which will not
-survive a restart until this is fixed. The hover text on the pill carries
+the found-block list, the current round, the best shares and a payout address
+saved while the warning is up, which will not survive a restart until this
+is fixed. The hover text on the pill carries
 the database's own error.
 
 Common causes:
@@ -81,8 +82,29 @@ Common causes:
 - Another program holds a write lock, such as an open `sqlite3` session.
   The pool waits up to 5 seconds for a lock before a write fails.
 
-A write failure clears by itself once a later write succeeds. A failure at
+After a write failure the pool writes the missing records again every 10
+seconds, and the warning clears once they are all on disk. A failure at
 startup stays until you fix the cause and restart the pool.
+
+## Check payout address
+
+A payout address saved from the dashboard is kept in the stats database. At
+startup the pool could not read that database, so it does not know whether
+an address was saved, and it is paying `coinbase_address` from `config.toml`.
+Mining continues.
+
+1. Open Settings and look at the address shown there. If it is not the right
+   one, enter the right one and save. It takes effect at once, but only until
+   the pool restarts, because there is no working database to keep it in.
+   With `allow_runtime_settings = false`, change `coinbase_address` in
+   `config.toml` instead and restart.
+2. Fix the database as described under
+   [Stats not saving](#stats-not-saving) and restart the pool.
+3. Open Settings again. The pool now uses whatever address the database
+   holds, which can be an older one than you entered in step 1. If it is
+   wrong, enter the right one and save again. An address in the database
+   wins over `config.toml`, so with `allow_runtime_settings = false` you have
+   to set that to `true` and restart to change it.
 
 ## Node stale
 

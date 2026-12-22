@@ -100,8 +100,10 @@ until a later release lifts them, which would be a compatible change.
 **Precedence for the payout address.** A value saved from the dashboard is
 stored in the stats database and wins over `coinbase_address` in the file on
 every later start, unless it is invalid for the node's current chain, in
-which case the file value applies and the mismatch is logged. Editing the
-file does not undo a dashboard save; the dashboard does.
+which case the file value applies and the mismatch is logged. If the
+database cannot be read at all, the file value applies, the log says so at
+error level, and `/api/settings` reports it as `saved_address_error`. Editing
+the file does not undo a dashboard save; the dashboard does.
 
 ### 2. Stratum V1
 
@@ -252,7 +254,7 @@ Served on `prometheus_addr`. No authentication. Intended for a trusted LAN.
 | `GET /history?since=<unix>` | JSON array of `{ts, hps}`. |
 | `GET /chart?window=36h\|1w\|1m\|6m` | An ECharts option object. Only the `series[0].data` array of `[ms, hps or null]` pairs is covered; the rest of the object is not. |
 | `GET /api/info` | `version`, `stratum_port`, `sv2_enabled`, `sv2_authority_pubkey` (or null), `network`, `coinbase_address`. |
-| `GET /api/settings` | `coinbase_address`, `network`, `address_valid`, `persisted`, `editable`. |
+| `GET /api/settings` | `coinbase_address`, `network`, `address_valid`, `persisted`, `editable`, `saved_address_error` (nullable: why an address saved earlier could not be read at startup). |
 | `POST /api/settings` | Body `{"coinbase_address": "..."}`. 200 `{ok, persisted}`; 422 `{error}` on an invalid address; 403 `{error}` when disabled or the origin check fails. A malformed body is rejected before those checks with a plain-text 4xx whose exact status is not covered. |
 | `POST /api/reset-best-hashrate` | 200 `{ok, best_hashrate_hps}`; 403 as above. |
 | `GET /metrics` | Prometheus text exposition; 503 when the recorder is not installed. |
@@ -366,13 +368,17 @@ unlabelled and fixed-reason counters exist from boot at zero.
   3h and 24h hashrate windows), and the dashboard-saved payout address.
   Deleting it loses exactly that list. If the file cannot be opened at boot
   the pool mines without persistence; if a write fails later, the pool keeps
-  mining and the next successful write clears the condition. Either way the
+  mining, writes the missing records again until that works, and then clears
+  the condition. Either way the
   failure is logged at error level and reported in `/stats`
   (`stats_store_error`), on the dashboard, and as `pool_stats_store_ok 0`.
 - **Found-block archive** at `found_block_dir`: `block_<height>_<hash>.hex`
   holding the raw block, moved to `submitted/` once the node has it and to
-  `rejected/` if the node rejects it outright on replay. A file still at the
-  top level on boot is resubmitted. The names and the three locations are
+  `rejected/` if the node rejects it outright on replay. A block that went in
+  late (background retry or replay) moves once the pool has settled whether it
+  is on the best chain and, if it is, the stats database has recorded it. A file still at the
+  top level on boot is resubmitted and, once the node has it on its best
+  chain, counted as a found block with the worker name `unknown`. The names and the three locations are
   promised.
 - **SV2 authority key** at `authority_key_file`: one line, base58check
   secp256k1 secret in the SRI key-utils format, created owner-only on first
