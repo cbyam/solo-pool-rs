@@ -2285,7 +2285,7 @@ async function loadDevice(panel) {
 const DEVICE_ERRORS = {
   not_local: 'This miner is not on a private network address, so the pool does not contact it.',
   no_answer: 'The miner did not answer. Behind Docker or another router the pool cannot see its real address.',
-  unsupported: 'This miner does not offer stats the pool can read. AxeOS-based miners are supported.',
+  unsupported: 'This miner does not offer stats the pool can read. AxeOS-based and Avalon miners are supported.',
 };
 
 function showDeviceMessage(panel, text) {
@@ -2324,13 +2324,17 @@ function showDevices(panel, devices) {
       item.appendChild(make('dd', null, value));
       vals.appendChild(item);
     };
-    const hour = s.hashrate_1h_hps !== null;
-    const reported = hour ? s.hashrate_1h_hps : s.hashrate_hps;
-    add('Miner says' + (hour ? ' (1h)' : ' (now)'), fmtHr(reported, false), 'Hashrate the miner measures itself');
+    const averaged = s.hashrate_avg_hps !== null;
+    const reported = averaged ? s.hashrate_avg_hps : s.hashrate_hps;
+    const span = !averaged ? 'now' : s.hashrate_avg_secs >= 3600 ? Math.round(s.hashrate_avg_secs / 3600) + 'h' : Math.round(s.hashrate_avg_secs / 60) + 'm';
+    add('Miner says (' + span + ')', fmtHr(reported, false), 'Hashrate the miner measures itself');
     // The pool's figure covers every device under the name, so with several
     // there is nothing to set beside one of them.
     if (devices.length === 1) add('From shares (3h)', fmtHr(panel.worker.hashrate_3h_hps || 0, false), 'Hashrate the pool works out from accepted shares. Luck moves it a few percent either way; it fills up over the first three hours.');
-    if (s.temp_c !== null) add('Chip temp', Math.round(s.temp_c) + ' °C');
+    if (s.temp_c !== null) {
+      const max = s.temp_max_c !== null ? ' · max ' + Math.round(s.temp_max_c) + ' °C' : '';
+      add('Chip temp', Math.round(s.temp_c) + ' °C' + max, max ? 'Average over the chips, and the hottest one' : '');
+    }
     if (s.vr_temp_c !== null) add('Regulator', Math.round(s.vr_temp_c) + ' °C', 'Voltage regulator temperature');
     if (s.fan_pct !== null || s.fan_rpm !== null) {
       add('Fan', [s.fan_pct !== null ? Math.round(s.fan_pct) + '%' : null, s.fan_rpm !== null ? Math.round(s.fan_rpm).toLocaleString() + ' rpm' : null].filter(Boolean).join(' · '));

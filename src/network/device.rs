@@ -1,8 +1,9 @@
 /// network/device.rs
 ///
 /// What a connected miner says about itself: temperature, power, fan and its
-/// own hashrate, read from its HTTP API when someone opens its panel on the
-/// dashboard. Nothing is polled in the background and nothing is stored.
+/// own hashrate, read from its API when someone opens its panel on the
+/// dashboard. Two kinds are known: AxeOS over HTTP, and the cgminer API of
+/// Avalon miners. Nothing is polled in the background and nothing is stored.
 ///
 /// The pool is asked for a worker by name, never for an address. It contacts
 /// only the address that worker is connected from, and only if that address is
@@ -22,11 +23,19 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, sync::Mutex};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Mutex,
+};
 
+const HTTP_PORT: u16 = 80;
+const CGMINER_PORT: u16 = 4028;
+/// Asks for three reports in one reply. All three only read.
+const CGMINER_REQUEST: &[u8] = br#"{"command":"version+summary+estats"}"#;
 /// Everything about one request: connect, send, and read the whole reply.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
-/// A NerdQAxe++ sends about 3 kB.
+/// A NerdQAxe++ sends about 3 kB, an Avalon Nano 3s about 2.5 kB.
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 /// How long an answer is reused, so several open dashboards cost a small
 /// device one request between them. Below the dashboard's 10 s refresh.
@@ -43,10 +52,14 @@ pub struct DeviceStats {
     pub model: Option<String>,
     pub firmware: Option<String>,
     pub hashrate_hps: f64,
-    /// The miner's own one-hour average, once it has been up that long.
-    pub hashrate_1h_hps: Option<f64>,
+    /// The miner's own average over `hashrate_avg_secs`, once it has been up
+    /// that long.
+    pub hashrate_avg_hps: Option<f64>,
+    pub hashrate_avg_secs: Option<u64>,
     pub power_w: Option<f64>,
     pub temp_c: Option<f64>,
+    /// The hottest chip, from miners that report it beside the average.
+    pub temp_max_c: Option<f64>,
     pub vr_temp_c: Option<f64>,
     pub fan_pct: Option<f64>,
     pub fan_rpm: Option<f64>,
@@ -129,7 +142,11 @@ impl DeviceClient {
                 return answer.clone();
             }
         }
-        let answer = fetch(SocketAddr::new(address, 80)).await;
+        let answer = fetch(
+            SocketAddr::new(address, HTTP_PORT),
+            SocketAddr::new(address, CGMINER_PORT),
+        )
+        .await;
         *slot = Some((Instant::now(), answer.clone()));
         answer
     }
@@ -145,7 +162,45 @@ fn is_private(address: IpAddr) -> bool {
     }
 }
 
-async fn fetch(target: SocketAddr) -> Answer {
+/// Try AxeOS, then cgminer. An Avalon answers HTTP too, with its login page.
+async fn fetch(http: SocketAddr, cgminer: SocketAddr) -> Answer {
+    let first = match fetch_axeos(http).await {
+        Err(e) => e,
+        ok => return ok,
+    };
+    match fetch_cgminer(cgminer).await {
+        // Most devices have nothing on this port. What HTTP said counts more.
+        Err(DeviceError::NoAnswer) => Err(first),
+        other => other,
+    }
+}
+
+async fn fetch_cgminer(target: SocketAddr) -> Answer {
+    let reply = tokio::time::timeout(FETCH_TIMEOUT, async {
+        let mut stream = TcpStream::connect(target).await?;
+        stream.write_all(CGMINER_REQUEST).await?;
+        // The miner closes the connection after its reply.
+        let mut reply = Vec::new();
+        stream
+            .take(MAX_REPLY_BYTES as u64 + 1)
+            .read_to_end(&mut reply)
+            .await?;
+        Ok::<_, std::io::Error>(reply)
+    })
+    .await
+    .map_err(|_| DeviceError::NoAnswer)?
+    .map_err(|_| DeviceError::NoAnswer)?;
+    if reply.len() > MAX_REPLY_BYTES {
+        return Err(DeviceError::Unsupported);
+    }
+    // cgminer ends its replies with a NUL.
+    let end = reply.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    let reply: Value =
+        serde_json::from_slice(&reply[..end]).map_err(|_| DeviceError::Unsupported)?;
+    parse_avalon(&reply).ok_or(DeviceError::Unsupported)
+}
+
+async fn fetch_axeos(target: SocketAddr) -> Answer {
     let body = tokio::time::timeout(FETCH_TIMEOUT, get_system_info(target))
         .await
         .map_err(|_| DeviceError::NoAnswer)??;
@@ -199,28 +254,20 @@ fn parse_axeos(reply: &Value) -> Option<DeviceStats> {
     let number = |key: &str| reply.get(key).and_then(Value::as_f64);
     // Sensors that are missing read 0 or -1.
     let positive = |key: &str| number(key).filter(|v| *v > 0.0);
-    let text = |key: &str| {
-        let text: String = reply
-            .get(key)?
-            .as_str()?
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_TEXT_CHARS)
-            .collect();
-        (!text.trim().is_empty()).then(|| text.trim().to_string())
-    };
+    let text = |key: &str| short_text(reply.get(key));
     reply.get("ASICModel")?;
     let hashrate_ghs = number("hashRate")?.max(0.0);
     let uptime_secs = reply.get("uptimeSeconds").and_then(Value::as_u64);
+    let hour_ghs = positive("hashRate_1h").filter(|_| uptime_secs.is_some_and(|up| up >= 3600));
     Some(DeviceStats {
         model: text("deviceModel").or_else(|| text("ASICModel")),
         firmware: text("version"),
         hashrate_hps: hashrate_ghs * 1e9,
-        hashrate_1h_hps: positive("hashRate_1h")
-            .filter(|_| uptime_secs.is_some_and(|up| up >= 3600))
-            .map(|ghs| ghs * 1e9),
+        hashrate_avg_hps: hour_ghs.map(|ghs| ghs * 1e9),
+        hashrate_avg_secs: hour_ghs.map(|_| 3600),
         power_w: positive("power"),
         temp_c: positive("temp"),
+        temp_max_c: None,
         vr_temp_c: positive("vrTemp"),
         fan_pct: number("fanspeed").filter(|v| (0.0..=100.0).contains(v)),
         fan_rpm: number("fanrpm").filter(|v| *v >= 0.0),
@@ -229,6 +276,80 @@ fn parse_axeos(reply: &Value) -> Option<DeviceStats> {
         wifi_rssi_dbm: number("wifiRSSI").filter(|v| *v < 0.0),
         uptime_secs,
     })
+}
+
+/// A device's string, without control characters and cut to a sane length.
+fn short_text(value: Option<&Value>) -> Option<String> {
+    let text: String = value?
+        .as_str()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TEXT_CHARS)
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Read the combined `version`, `summary` and `estats` reports of an Avalon.
+/// `None` for other miners that speak the cgminer API: their `estats` differ
+/// from vendor to vendor.
+///
+/// The sensors sit in one text field per hash board, `MM ID0` and so on, as
+/// `Name[value]` pairs that vary with the model and firmware. A name that is
+/// missing reads as null. No power: the last number in `PS[...]` looks like
+/// watts, but nothing the miner reports says so.
+fn parse_avalon(reply: &Value) -> Option<DeviceStats> {
+    let version = reply.pointer("/version/0/VERSION/0");
+    let summary = reply.pointer("/summary/0/SUMMARY/0")?;
+    let boards: Vec<&str> = reply
+        .pointer("/estats/0/STATS")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter(|(key, _)| key.starts_with("MM ID"))
+        .filter_map(|(_, value)| value.as_str())
+        .collect();
+    let first = *boards.first()?;
+    // Sensors that are missing read 0 or -273.
+    let positive = |board: &str, name: &str| bracketed(board, name).filter(|v| *v > 0.0);
+    // With several boards, the one that needs attention is the hottest.
+    let hottest = |name: &str| {
+        boards
+            .iter()
+            .filter_map(|board| positive(board, name))
+            .reduce(f64::max)
+    };
+    let mhs = |key: &str| summary.get(key).and_then(Value::as_f64);
+    let uptime_secs = summary.get("Elapsed").and_then(Value::as_u64);
+    let avg_mhs = mhs("MHS 15m").filter(|v| *v > 0.0 && uptime_secs.is_some_and(|up| up >= 900));
+    Some(DeviceStats {
+        model: short_text(version.and_then(|v| v.get("PROD")))
+            .or_else(|| short_text(version.and_then(|v| v.get("MODEL")))),
+        firmware: short_text(version.and_then(|v| v.get("LVERSION"))),
+        hashrate_hps: mhs("MHS 1m").or_else(|| mhs("MHS av"))?.max(0.0) * 1e6,
+        hashrate_avg_hps: avg_mhs.map(|v| v * 1e6),
+        hashrate_avg_secs: avg_mhs.map(|_| 900),
+        temp_c: hottest("TAvg"),
+        temp_max_c: hottest("TMax"),
+        fan_pct: bracketed(first, "FanR").filter(|v| (0.0..=100.0).contains(v)),
+        fan_rpm: bracketed(first, "Fan1").filter(|v| *v >= 0.0),
+        frequency_mhz: positive(first, "Freq"),
+        uptime_secs,
+        ..Default::default()
+    })
+}
+
+/// The number in `Name[12.5]` or `Name[29%]`. The name must stand alone, so
+/// `Avg` does not match `TAvg[90]`.
+fn bracketed(text: &str, name: &str) -> Option<f64> {
+    let open = format!("{name}[");
+    let (at, _) = text
+        .match_indices(&open)
+        .find(|(at, _)| *at == 0 || text.as_bytes()[at - 1] == b' ')?;
+    let (value, _) = text[at + open.len()..].split_once(']')?;
+    let value: f64 = value.trim().trim_end_matches('%').parse().ok()?;
+    value.is_finite().then_some(value)
 }
 
 #[cfg(test)]
@@ -254,7 +375,8 @@ mod tests {
         let stats = parse_axeos(&nerdqaxe()).unwrap();
         assert_eq!(stats.model.as_deref(), Some("NerdQAxe++"));
         assert_eq!(stats.hashrate_hps, 5730.376e9);
-        assert_eq!(stats.hashrate_1h_hps, Some(5749.381007e9));
+        assert_eq!(stats.hashrate_avg_hps, Some(5749.381007e9));
+        assert_eq!(stats.hashrate_avg_secs, Some(3600));
         assert_eq!(stats.power_w, Some(95.625));
         assert_eq!(stats.temp_c, Some(59.9375));
         assert_eq!(stats.uptime_secs, Some(17858));
@@ -276,7 +398,7 @@ mod tests {
         assert_eq!(stats.hashrate_hps, 0.0);
         assert_eq!(stats.firmware.unwrap().len(), MAX_TEXT_CHARS);
         let none = [
-            stats.hashrate_1h_hps,
+            stats.hashrate_avg_hps,
             stats.power_w,
             stats.temp_c,
             stats.vr_temp_c,
@@ -284,6 +406,81 @@ mod tests {
             stats.wifi_rssi_dbm,
         ];
         assert_eq!(none, [None; 6]);
+    }
+
+    /// An Avalon Nano 3s reply, cut down, with made-up identities.
+    fn avalon() -> Value {
+        serde_json::json!({
+            "version": [{"VERSION": [{
+                "PROD": "Avalon Nano3s", "MODEL": "Nano3s",
+                "LVERSION": "25061101_97e23a6", "DNA": "0201000000000001",
+                "MAC": "e0e1a9000001"
+            }]}],
+            "summary": [{"SUMMARY": [{
+                "Elapsed": 1488345, "MHS av": 6645154.20, "MHS 5s": 12631541.23,
+                "MHS 1m": 7568834.14, "MHS 15m": 6919643.20
+            }]}],
+            "estats": [{"STATS": [
+                {"STATS": 0, "ID": "AVALON0", "MM ID0": "Ver[Nano3s-25061101_97e23a6] \
+                    DNA[0201000000000001] SYSTEMSTATU[Work: In Work, Hash Board: 1] \
+                    ITemp[-273] OTemp[65] TMax[95] TAvg[90] TarT[90] Fan1[1340] \
+                    FanR[29%] PS[0 0 27456 4 0 3652 134] Freq[466.46] MTmax[94] MTavg[90]"},
+                {"STATS": 1, "ID": "POOL0"}
+            ]}],
+            "id": 1
+        })
+    }
+
+    #[test]
+    fn an_avalon_reply_is_read_without_its_identifiers() {
+        let stats = parse_avalon(&avalon()).unwrap();
+        assert_eq!(
+            stats,
+            DeviceStats {
+                model: Some("Avalon Nano3s".into()),
+                firmware: Some("25061101_97e23a6".into()),
+                hashrate_hps: 7568834.14e6,
+                hashrate_avg_hps: Some(6919643.20e6),
+                hashrate_avg_secs: Some(900),
+                temp_c: Some(90.0),
+                temp_max_c: Some(95.0),
+                fan_pct: Some(29.0),
+                fan_rpm: Some(1340.0),
+                frequency_mhz: Some(466.46),
+                uptime_secs: Some(1488345),
+                ..Default::default()
+            }
+        );
+        let sent = serde_json::to_string(&stats).unwrap();
+        assert!(!sent.contains("0001"), "an identifier leaked: {sent}");
+    }
+
+    #[test]
+    fn an_avalon_with_other_firmware_loses_only_what_is_missing() {
+        let mut reply = avalon();
+        reply["version"] = Value::Null;
+        reply["estats"][0]["STATS"] = serde_json::json!([
+            {"MM ID0": "TMax[70] TAvg[bad] Fan1[", "MM ID1": "TAvg[61] TMax[88]"}
+        ]);
+        let stats = parse_avalon(&reply).unwrap();
+        assert_eq!(stats.model, None);
+        assert_eq!((stats.temp_c, stats.temp_max_c), (Some(61.0), Some(88.0)));
+        assert_eq!((stats.fan_rpm, stats.fan_pct), (None, None));
+
+        // Another vendor's cgminer has no such field.
+        reply["estats"][0]["STATS"] = serde_json::json!([{"ID": "BTM_SOC0", "temp1": 60}]);
+        assert_eq!(parse_avalon(&reply), None);
+        assert_eq!(parse_avalon(&nerdqaxe()), None);
+    }
+
+    #[test]
+    fn a_bracketed_name_must_stand_alone() {
+        let text = "MTavg[1] TAvg[2.5] FanR[29%] E[] X[a]";
+        assert_eq!(bracketed(text, "TAvg"), Some(2.5));
+        assert_eq!(bracketed(text, "FanR"), Some(29.0));
+        for name in ["avg", "Avg", "E", "X", "Fan"] {
+            assert_eq!(bracketed(text, name), None, "{name}");
+        }
     }
 
     #[test]
@@ -346,7 +543,7 @@ mod tests {
             b.len()
         );
         for reply in [with_length("200 OK", &body), chunked] {
-            let stats = fetch(device(reply).await).await.unwrap();
+            let stats = fetch_axeos(device(reply).await).await.unwrap();
             assert_eq!(stats.model.as_deref(), Some("NerdQAxe++"));
         }
     }
@@ -359,7 +556,7 @@ mod tests {
         let huge = with_length("200 OK", &" ".repeat(MAX_REPLY_BYTES + 1));
         for reply in [page, redirect.to_string(), huge] {
             assert_eq!(
-                fetch(device(reply).await).await,
+                fetch_axeos(device(reply).await).await,
                 Err(DeviceError::Unsupported)
             );
         }
@@ -367,7 +564,7 @@ mod tests {
         let stalled = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{".to_string();
         let started = Instant::now();
         assert_eq!(
-            fetch(device(stalled).await).await,
+            fetch_axeos(device(stalled).await).await,
             Err(DeviceError::NoAnswer)
         );
         assert!(started.elapsed() < FETCH_TIMEOUT + Duration::from_secs(2));
@@ -381,6 +578,48 @@ mod tests {
         let views = Arc::new(DeviceClient::default()).query(vec![address]).await;
         println!("{}", serde_json::to_string(&views).unwrap());
         assert_eq!(views[0].error, None);
+    }
+
+    /// Answer one cgminer request with `reply`, then close, as cgminer does.
+    async fn cgminer(reply: Vec<u8>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; CGMINER_REQUEST.len()];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, CGMINER_REQUEST);
+            let _ = stream.write_all(&reply).await;
+        });
+        address
+    }
+
+    /// A port nothing listens on.
+    async fn closed() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_avalon_is_found_behind_its_login_page() {
+        let page = with_length("200 OK", "<!DOCTYPE html>");
+        let mut reply = avalon().to_string().into_bytes();
+        reply.push(0);
+        let stats = fetch(device(page.clone()).await, cgminer(reply).await)
+            .await
+            .unwrap();
+        assert_eq!(stats.model.as_deref(), Some("Avalon Nano3s"));
+
+        // Neither API: say what the web server said, or that nothing did.
+        let answer = fetch(device(page.clone()).await, closed().await).await;
+        assert_eq!(answer, Err(DeviceError::Unsupported));
+        let answer = fetch(closed().await, closed().await).await;
+        assert_eq!(answer, Err(DeviceError::NoAnswer));
+        // Endless or garbled replies are refused.
+        for reply in [vec![b' '; MAX_REPLY_BYTES + 10], b"not json".to_vec()] {
+            let answer = fetch(closed().await, cgminer(reply).await).await;
+            assert_eq!(answer, Err(DeviceError::Unsupported));
+        }
     }
 
     #[tokio::test]

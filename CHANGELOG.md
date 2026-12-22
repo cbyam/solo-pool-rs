@@ -16,7 +16,8 @@ a new capability bumps the **minor** version, and everything else bumps the
   miner reports about itself: its own hashrate beside the one the pool works
   out from shares, temperatures, fan, power, efficiency, Wi-Fi signal and
   firmware. Works with AxeOS and firmware derived from it (Bitaxe, NerdAxe,
-  NerdQAxe). The pool asks the miner only while its panel is open, stores
+  NerdQAxe), and with Avalon miners through their cgminer API, without power
+  and efficiency. The pool asks the miner only while its panel is open, stores
   nothing, and contacts only private network addresses. New route:
   `GET /api/worker-device?worker=<name>`.
 
