@@ -993,7 +993,7 @@ fn cancel_pool_deltas(rpc: &RpcClient, knots: bool) -> Result<u64, crate::error:
 /// there is no stats database to ask. Silent when the node is unreachable or
 /// lacks the RPC, so a healthy install never gets a boot warning from it.
 pub async fn clear_leftover_deltas(rpc: Arc<RpcClient>, stats: Arc<PoolStats>) {
-    if stats.has_store() && stats.load_setting(MARKER_KEY).as_deref() != Some("1") {
+    if stats.has_store() && !matches!(stats.load_setting(MARKER_KEY), Ok(Some(v)) if v == "1") {
         return;
     }
     let res = tokio::task::spawn_blocking(move || {

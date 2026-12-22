@@ -7,7 +7,11 @@ use crate::metrics;
 ///  - Maintains a job history window for stale-share accounting
 ///  - Is the single writer to block template state; sessions are read-only
 use crate::{
-    bitcoin::{rpc::RpcClient, template, zmq::NewBlockReceiver},
+    bitcoin::{
+        rpc::{BlockFate, RpcClient},
+        template,
+        zmq::NewBlockReceiver,
+    },
     config::PoolConfig,
     error::PoolError,
     mining::{
@@ -289,9 +293,11 @@ impl TemplateEngine {
     /// success, so the replay can be dumb and safe. Blocks the node rejects
     /// outright move to `rejected/` so they are not retried forever.
     ///
-    /// Replayed blocks are not credited to the dashboard's block counter:
-    /// most will be duplicates of blocks that were counted (and persisted)
-    /// before the restart.
+    /// A confirmed replay is credited to the block counter if the block is on
+    /// the best chain. Every path that
+    /// credits a block also moves its file out of this directory, so a file
+    /// still here was normally never counted; `PoolStats` ignores a hash it
+    /// already has.
     pub async fn replay_archived_blocks(self: &Arc<Self>) {
         let dir = self.pool_cfg.found_block_dir.clone();
         let pending = {
@@ -307,9 +313,10 @@ impl TemplateEngine {
             "{} archived block(s) in {dir} were never confirmed submitted; replaying",
             pending.len()
         );
+        // Submit every file before settling any: settling writes to the stats
+        // database, and nothing may hold up a submission.
+        let mut confirmed = Vec::new();
         for path in pending {
-            let (height, hash_hex) =
-                parse_archive_name(&path).unwrap_or_else(|| (0, path.display().to_string()));
             let block_hex = match std::fs::read_to_string(&path) {
                 Ok(h) => Arc::new(h.trim().to_string()),
                 Err(e) => {
@@ -317,27 +324,51 @@ impl TemplateEngine {
                     continue;
                 }
             };
+            let named = parse_archive_name(&path);
+            let found = FoundRef {
+                credit: named.is_some().then(|| {
+                    let (found_ts, network_difficulty) = header_time_and_difficulty(&block_hex);
+                    BlockCredit::Replayed {
+                        found_ts,
+                        network_difficulty,
+                    }
+                }),
+                height: named.as_ref().map_or(0, |(height, _)| *height),
+                hash_hex: named.map_or_else(|| path.display().to_string(), |(_, hash)| hash),
+                path,
+            };
             match self.try_submit(block_hex.clone()).await {
-                Ok(()) => {
-                    info!(
-                        "Replayed archived block {hash_hex} (height {height}): \
-                         node has it"
-                    );
-                    file_archived_block(&dir, &path, "submitted");
-                }
+                Ok(()) => confirmed.push((found, block_hex)),
                 Err(e) if is_permanent_reject(&e) || is_node_side_error(&e) => {
                     error!(
-                        "Archived block {hash_hex} (height {height}) rejected on \
-                         replay: {e}; filing under rejected/"
+                        "Archived block {} (height {}) rejected on replay: {e}; \
+                         filing under rejected/",
+                        found.hash_hex, found.height
                     );
-                    file_archived_block(&dir, &path, "rejected");
+                    file_archived_block(&dir, &found.path, "rejected");
                 }
                 Err(e) => {
                     warn!(
-                        "Replay of archived block {hash_hex} (height {height}) \
-                         failed: {e}; retrying in the background"
+                        "Replay of archived block {} (height {}) failed: {e}; \
+                         retrying in the background",
+                        found.hash_hex, found.height
                     );
-                    self.spawn_resubmit_task(height, hash_hex, block_hex, None);
+                    self.spawn_resubmit_task(found, block_hex);
+                }
+            }
+        }
+        for (found, block_hex) in confirmed {
+            let found = Arc::new(found);
+            match self.settle_confirmed(found.clone()).await {
+                Ok(true) => {}
+                Ok(false) => self.spawn_resubmit_task(found, block_hex),
+                Err(e) => {
+                    warn!(
+                        "Archived block {} (height {}) is with the node, but could \
+                         not be checked: {e}; retrying in the background",
+                        found.hash_hex, found.height
+                    );
+                    self.spawn_resubmit_task(found, block_hex);
                 }
             }
         }
@@ -658,10 +689,16 @@ impl TemplateEngine {
         }
 
         self.spawn_resubmit_task(
-            height,
-            hash_hex.to_owned(),
+            FoundRef {
+                height,
+                hash_hex: hash_hex.to_owned(),
+                path: archive_path(&self.pool_cfg.found_block_dir, height, hash_hex),
+                credit: Some(BlockCredit::Live {
+                    worker: worker.to_owned(),
+                    stats,
+                }),
+            },
             block_hex,
-            Some((worker.to_owned(), stats)),
         );
         Err(last_err
             .unwrap_or_else(|| PoolError::Other(anyhow::anyhow!("submitblock never attempted"))))
@@ -694,41 +731,130 @@ impl TemplateEngine {
         });
     }
 
+    /// Finish off a block the node has, outside the inline submit path: count
+    /// it, then file its archive. These blocks are late, so another block may
+    /// have taken the height first; one the best chain has left behind earned
+    /// nothing and is not counted. `Ok(false)` means it is too early to tell.
+    /// That and an error, when the node cannot be asked, change nothing: call
+    /// again later.
+    async fn settle_confirmed(self: &Arc<Self>, found: Arc<FoundRef>) -> Result<bool, PoolError> {
+        let engine = self.clone();
+        task::spawn_blocking(move || engine.settle_confirmed_blocking(&found))
+            .await
+            .map_err(|e| PoolError::Other(anyhow::anyhow!("settling task panicked: {e}")))?
+    }
+
+    fn settle_confirmed_blocking(&self, found: &FoundRef) -> Result<bool, PoolError> {
+        let FoundRef {
+            height,
+            hash_hex,
+            path,
+            credit,
+        } = found;
+        let Some(credit) = credit else {
+            warn!(
+                "The node has archived block {hash_hex}, but the file name does not \
+                 give its hash; not adding it to the found blocks"
+            );
+            file_archived_block(&self.pool_cfg.found_block_dir, path, "submitted");
+            return Ok(true);
+        };
+        let fate = self.rpc.block_fate(hash_hex, *height)?;
+        if fate == BlockFate::Undecided {
+            return Ok(false);
+        }
+        let mut on_disk = true;
+        if fate == BlockFate::OnBestChain {
+            let stats = match credit {
+                BlockCredit::Live { stats, .. } => stats,
+                BlockCredit::Replayed { .. } => &self.stats,
+            };
+            let counted = match credit {
+                BlockCredit::Live { worker, .. } => stats.block_found(worker, hash_hex, *height),
+                BlockCredit::Replayed {
+                    found_ts,
+                    network_difficulty,
+                } => stats.replayed_block_found(hash_hex, *height, *found_ts, *network_difficulty),
+            };
+            if counted {
+                metrics::block_found();
+                metrics::block_submission_success();
+            }
+            on_disk = stats.found_block_on_disk(hash_hex);
+            info!("🏆 Block {hash_hex} (height {height}) is on the node's best chain");
+        } else {
+            warn!(
+                "Block {hash_hex} (height {height}) reached the node too late: it is \
+                 valid but another block has its height. Not counted as found"
+            );
+        }
+        // Until the count is on disk the file stays, so the next start replays
+        // it and counts it then. A hash already counted is ignored.
+        if !on_disk {
+            warn!(
+                "Leaving {} in place: the stats database has not recorded the block",
+                path.display()
+            );
+        } else if path.exists() {
+            file_archived_block(&self.pool_cfg.found_block_dir, path, "submitted");
+        }
+        Ok(true)
+    }
+
     /// Keep resubmitting a found block in the background after the in-line
     /// attempts failed — e.g. while bitcoind restarts. `submit_block` treats
     /// "duplicate" as success, so racing an earlier attempt is harmless.
-    /// `credit` is the worker and stats to credit on success; `None` for a
-    /// boot-time replay, which must not count a block twice.
     fn spawn_resubmit_task(
         self: &Arc<Self>,
-        height: u64,
-        hash_hex: String,
+        found: impl Into<Arc<FoundRef>>,
         block_hex: Arc<String>,
-        credit: Option<(String, Arc<crate::stats::PoolStats>)>,
     ) {
         let engine = self.clone();
+        let found = found.into();
         tokio::spawn(async move {
+            let FoundRef {
+                hash_hex, height, ..
+            } = &*found;
             let deadline = Instant::now() + SUBMIT_RETRY_DEADLINE;
             let mut attempt = SUBMIT_INLINE_ATTEMPTS;
+            // Once the node has the block, only its place in the chain is
+            // left to ask about. An error there starts over with a submit.
+            let mut at_node = false;
             while Instant::now() < deadline {
                 tokio::time::sleep(SUBMIT_RETRY_INTERVAL).await;
+                if at_node {
+                    match engine.settle_confirmed(found.clone()).await {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(e) => {
+                            warn!("Could not check block {hash_hex} (height {height}): {e}");
+                            at_node = false;
+                        }
+                    }
+                    continue;
+                }
                 attempt += 1;
                 match engine.try_submit(block_hex.clone()).await {
-                    Ok(()) => {
-                        engine.mark_archived_submitted(height, &hash_hex);
-                        if let Some((worker, stats)) = &credit {
-                            metrics::block_found();
-                            metrics::block_submission_success();
-                            // Mirror the inline-success path so the dashboard's
-                            // block count / last-block panel agree with Prometheus.
-                            stats.block_found(worker, &hash_hex, height);
+                    Ok(()) => match engine.settle_confirmed(found.clone()).await {
+                        Ok(true) => {
+                            info!(
+                                "Block {hash_hex} (height {height}) reached the node on \
+                                 retry attempt {attempt}"
+                            );
+                            return;
                         }
-                        info!(
-                            "🏆 Block {hash_hex} (height {height}) accepted on \
-                             retry attempt {attempt}"
-                        );
-                        return;
-                    }
+                        Ok(false) => {
+                            info!(
+                                "The node has block {hash_hex} (height {height}), but not \
+                                 on its best chain yet; waiting for that to be decided"
+                            );
+                            at_node = true;
+                        }
+                        Err(e) => warn!(
+                            "Block {hash_hex} (height {height}) is with the node, but \
+                             could not be checked: {e}"
+                        ),
+                    },
                     Err(e) if is_permanent_reject(&e) => {
                         error!(
                             "Block {hash_hex} (height {height}) permanently \
@@ -744,6 +870,13 @@ impl TemplateEngine {
                     }
                 }
             }
+            if at_node {
+                warn!(
+                    "Block {hash_hex} (height {height}) is still not on the node's best \
+                     chain; the next start checks it again"
+                );
+                return;
+            }
             error!(
                 "Giving up resubmitting block {hash_hex} (height {height}) after {:?}; \
                  its hex remains archived in {} — submit manually with \
@@ -752,6 +885,46 @@ impl TemplateEngine {
             );
         });
     }
+}
+
+/// A found block handled outside the inline submit path.
+struct FoundRef {
+    height: u64,
+    hash_hex: String,
+    /// Its archive file at the top level of `found_block_dir`.
+    path: PathBuf,
+    /// How to count it. `None` when a replayed file's name does not give its
+    /// hash.
+    credit: Option<BlockCredit>,
+}
+
+/// How to count a found block once the node confirms it.
+enum BlockCredit {
+    /// Found by a miner connected to this process.
+    Live {
+        worker: String,
+        stats: Arc<crate::stats::PoolStats>,
+    },
+    /// Found by an earlier run and read back from the archive.
+    Replayed {
+        found_ts: u64,
+        network_difficulty: f64,
+    },
+}
+
+/// When a raw block was found and the network difficulty it met, from its
+/// header: `nTime` and `nBits`, little-endian at bytes 68 and 72. The archive
+/// file's own timestamp is no use for this, since a plain copy resets it.
+fn header_time_and_difficulty(block_hex: &str) -> (u64, f64) {
+    let field = |at: usize| {
+        let bytes = hex::decode(block_hex.get(at..at + 8)?).ok()?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let found_ts = field(136).map_or(u64::MAX, u64::from);
+    let difficulty = field(144)
+        .and_then(|bits| template::bits_to_difficulty(&format!("{bits:08x}")).ok())
+        .unwrap_or(0.0);
+    (found_ts, difficulty)
 }
 
 /// A consensus-level rejection: the block itself is invalid or outdated, so
@@ -951,15 +1124,14 @@ mod tests {
         assert_eq!(failed_retry_delay(u32::MAX).as_secs(), 30);
     }
 
-    /// A node that answers `getblocktemplate` from `replies` in order: the
-    /// previous-block hash of a template, or None for the HTTP 503 bitcoind
-    /// sends when its RPC work queue is full. The last reply repeats.
-    fn fake_node(replies: Vec<Option<&'static str>>) -> String {
+    /// A node that answers every RPC with `reply(method)`; `None` is a 503.
+    fn fake_rpc(
+        mut reply: impl FnMut(&str) -> Option<serde_json::Value> + Send + 'static,
+    ) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            let mut call = 0;
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -978,27 +1150,19 @@ mod tests {
                     let mut body = vec![0; len];
                     reader.read_exact(&mut body).unwrap();
                     let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(req["method"], "getblocktemplate");
-                    let (status, body) = match replies[call.min(replies.len() - 1)] {
+                    let (status, body) = match reply(req["method"].as_str().unwrap()) {
                         None => (
                             "503 Service Unavailable",
                             "Work queue depth exceeded".to_string(),
                         ),
-                        Some(prev) => (
+                        Some(result) => (
                             "200 OK",
                             serde_json::json!({
-                                "id": req["id"], "error": null, "result": {
-                                    "version": 0x2000_0000, "previousblockhash": prev,
-                                    "bits": "207fffff", "curtime": 1_797_900_000,
-                                    "mintime": 1_797_800_000, "height": 200 + call,
-                                    "coinbasevalue": 5_000_000_000u64,
-                                    "transactions": [], "rules": ["segwit"],
-                                }
+                                "id": req["id"], "error": null, "result": result
                             })
                             .to_string(),
                         ),
                     };
-                    call += 1;
                     write!(
                         stream,
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1011,15 +1175,134 @@ mod tests {
         url
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failed_fetch_at_a_new_tip_is_retried_before_the_ntime_tick() {
+    /// A node whose `getblocktemplate` answers are, in order, a template on the
+    /// given tip or a failure. The last answer repeats.
+    fn fake_node(replies: Vec<Option<&'static str>>) -> String {
+        let mut call = 0;
+        fake_rpc(move |method| {
+            assert_eq!(method, "getblocktemplate");
+            let reply = replies[call.min(replies.len() - 1)].map(|prev| {
+                serde_json::json!({
+                    "version": 0x2000_0000, "previousblockhash": prev,
+                    "bits": "207fffff", "curtime": 1_797_900_000,
+                    "mintime": 1_797_800_000, "height": 200 + call,
+                    "coinbasevalue": 5_000_000_000u64,
+                    "transactions": [], "rules": ["segwit"],
+                })
+            });
+            call += 1;
+            reply
+        })
+    }
+
+    fn test_config(rpc_url: String) -> crate::config::Config {
         let mut cfg: crate::config::Config =
             toml::from_str(include_str!("../../config.toml.example")).unwrap();
         cfg.pool.coinbase_address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".into();
-        cfg.bitcoin_rpc.url = fake_node(vec![Some(A), None, Some(B)]);
+        cfg.bitcoin_rpc.url = rpc_url;
         cfg.bitcoin_rpc.cookie_path = Some("/nonexistent/.cookie".into());
         cfg.bitcoin_rpc.user = Some("u".into());
         cfg.bitcoin_rpc.password = Some("p".into());
+        cfg
+    }
+
+    /// Difficulty 1 (nBits 0x1d00ffff), nTime 1,700,000,000.
+    fn raw_block() -> String {
+        format!("{}00f15365ffff001d00000000", "00".repeat(68))
+    }
+
+    /// Archive a block, replay it with a pool on `db_path`, and return the
+    /// stats. The node has the block at `confirmations` and its tip at `tip`.
+    async fn replay_with(
+        dir: &str,
+        db_path: Option<String>,
+        confirmations: i64,
+        tip: u64,
+    ) -> std::sync::Arc<crate::stats::PoolStats> {
+        let mut cfg = test_config(fake_rpc(move |method| {
+            Some(match method {
+                "submitblock" => serde_json::json!("duplicate"),
+                "getblockheader" => serde_json::json!({ "confirmations": confirmations }),
+                "getblockcount" => serde_json::json!(tip),
+                other => panic!("unexpected call {other}"),
+            })
+        }));
+        cfg.pool.found_block_dir = dir.to_string();
+        let stats = crate::stats::PoolStats::new_with_store(db_path);
+        let engine = TemplateEngine::new(
+            std::sync::Arc::new(crate::bitcoin::rpc::RpcClient::new(&cfg.bitcoin_rpc).unwrap()),
+            cfg.pool.clone(),
+            crate::settings::RuntimeSettings::new(&cfg.pool, "regtest").unwrap(),
+            stats.clone(),
+            None,
+            None,
+        );
+        engine.replay_archived_blocks().await;
+        stats
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_confirmed_by_the_boot_replay_is_counted_once() {
+        let dir = temp_dir("replay-credit");
+        let db = Some(format!("{dir}/stats.sqlite"));
+        let path = archive_found_block(&dir, 5, H, &raw_block()).unwrap();
+        let snap = replay_with(&dir, db.clone(), 3, 7).await.snapshot();
+        assert_eq!(snap.blocks_found, 1);
+        assert_eq!(snap.last_block_hash, H);
+        assert_eq!(snap.found_blocks[0].height, 5);
+        assert_eq!(snap.found_blocks[0].ts, 1_700_000_000);
+        assert_eq!(snap.found_blocks[0].network_difficulty, 1.0);
+        assert!(!path.exists());
+
+        // The same file again, as after a failed move: not counted twice.
+        archive_found_block(&dir, 5, H, &raw_block()).unwrap();
+        assert_eq!(replay_with(&dir, db, 3, 7).await.snapshot().blocks_found, 1);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replayed_block_that_lost_its_height_is_not_counted() {
+        let dir = temp_dir("replay-stale");
+        let path = archive_found_block(&dir, 5, H, &raw_block()).unwrap();
+        let stats = replay_with(&dir, None, -1, 11).await;
+        assert_eq!(stats.snapshot().blocks_found, 0);
+        assert!(!path.exists(), "the node has it; no reason to replay again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replayed_block_the_chain_may_still_reach_is_kept() {
+        // A node still catching up has not connected the block's parent; one
+        // in a same-height race may switch to it.
+        for tip in [3, 5, 10] {
+            let dir = temp_dir(&format!("replay-undecided-{tip}"));
+            let path = archive_found_block(&dir, 5, H, &raw_block()).unwrap();
+            let stats = replay_with(&dir, None, -1, tip).await;
+            assert_eq!(stats.snapshot().blocks_found, 0);
+            assert!(path.exists(), "gave up on a block that can still win");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replayed_block_stays_archived_until_the_database_has_it() {
+        let dir = temp_dir("replay-no-db");
+        let path = archive_found_block(&dir, 5, H, &raw_block()).unwrap();
+        let broken = format!("{dir}/missing/stats.sqlite");
+        let stats = replay_with(&dir, Some(broken), 3, 7).await;
+        assert_eq!(stats.snapshot().blocks_found, 1);
+        assert!(path.exists(), "filed away with no record of it on disk");
+
+        let stats = replay_with(&dir, Some(format!("{dir}/stats.sqlite")), 3, 7).await;
+        assert_eq!(stats.snapshot().blocks_found, 1);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_fetch_at_a_new_tip_is_retried_before_the_ntime_tick() {
+        let cfg = test_config(fake_node(vec![Some(A), None, Some(B)]));
         let engine = TemplateEngine::new(
             std::sync::Arc::new(crate::bitcoin::rpc::RpcClient::new(&cfg.bitcoin_rpc).unwrap()),
             cfg.pool.clone(),

@@ -109,7 +109,10 @@ async fn main() -> Result<()> {
         .context("Querying node chain (getblockchaininfo)")?;
     info!(chain = %node_chain, "Connected node chain detected");
     let runtime_settings = settings::RuntimeSettings::new(&config.pool, &node_chain)?;
-    runtime_settings.apply_persisted(stats.load_setting("coinbase_address"));
+    match stats.load_setting("coinbase_address") {
+        Ok(address) => runtime_settings.apply_persisted(address),
+        Err(e) => runtime_settings.saved_address_unreadable(e),
+    }
     if let Some(reason) = runtime_settings.paused_reason() {
         tracing::warn!("{reason}");
     }
@@ -365,6 +368,8 @@ async fn main() -> Result<()> {
              it is archived and will be replayed at next start"
         );
     }
+    // A block credited while waiting may have failed to reach the database.
+    stats.rewrite_lost_records();
     info!("Shutdown complete");
     Ok(())
 }

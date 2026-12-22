@@ -411,7 +411,8 @@ down. Pool-wide series never expire.
 
 If the stats database cannot be opened, or stops taking writes, the pool keeps
 mining and shows a red **Stats not saving** pill on the dashboard until the
-problem clears; found blocks, the round and best shares are what is at risk.
+problem clears; found blocks, the round, best shares and a newly saved payout
+address are what is at risk.
 The [FAQ](docs/faq.md) covers what each dashboard warning means and what to
 check.
 

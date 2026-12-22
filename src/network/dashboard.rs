@@ -309,6 +309,9 @@ struct SettingsView {
     persisted: bool,
     /// Whether changes are allowed ([metrics] allow_runtime_settings).
     editable: bool,
+    /// Why an address saved from the dashboard could not be read at boot. The
+    /// pool then pays the config.toml address; null once that is settled.
+    saved_address_error: Option<String>,
 }
 
 async fn settings_get(State(state): State<DashState>) -> Json<SettingsView> {
@@ -318,6 +321,7 @@ async fn settings_get(State(state): State<DashState>) -> Json<SettingsView> {
         address_valid: state.settings.address_valid(),
         persisted: state.stats.has_store(),
         editable: state.allow_settings,
+        saved_address_error: state.settings.saved_address_error(),
     })
 }
 
@@ -934,13 +938,13 @@ tr:last-child td { border-bottom: none; }
 
 /* Top-bar "mining paused" pill: keeps the safety state visible while Settings
    lives in a modal. */
-#paused-pill {
+#paused-pill, #address-pill {
   display: none; align-items: center; gap: 0.35rem; cursor: pointer;
   font-size: 0.66rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
   color: var(--bad); border: 1px solid var(--bad); border-radius: 5px;
   padding: 0.3rem 0.5rem; background: none; font-family: inherit; text-align: left;
 }
-#paused-pill.show { display: inline-flex; }
+#paused-pill.show, #address-pill.show { display: inline-flex; }
 /* Top-bar "node stale" pill: the pool has not built a job from a fresh template
    in a while, usually because bitcoind's RPC is down. */
 #node-pill {
@@ -952,8 +956,8 @@ tr:last-child td { border-bottom: none; }
 #node-pill.show { display: inline-flex; }
 #node-pill.bad { color: var(--bad); border-color: var(--bad); }
 /* Top-bar "stats not saving" pill: a configured stats database failed to open or
-   stopped taking writes. Mining is unaffected; found blocks, the round and the
-   best shares are what is at risk. The error text rides in the tooltip. */
+   stopped taking writes. Mining continues; found blocks, the round, the best
+   shares and a newly saved payout address are what is at risk. The error text rides in the tooltip. */
 #store-pill {
   display: none; align-items: center; gap: 0.35rem; cursor: pointer; text-decoration: none;
   font-size: 0.66rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
@@ -1019,6 +1023,7 @@ tr:last-child td { border-bottom: none; }
   <div class="brand"><img id="brand-logo" class="mark" src="/logo-dark.svg" alt="solo-pool-rs logo" width="64" height="64"><span class="name">solo-pool-rs</span><span id="net-badge" hidden></span></div>
   <div class="topbar-alerts">
     <button id="paused-pill" title="The payout address is not valid for the node's network. Open Settings.">&#9888; Mining paused</button>
+    <button id="address-pill" title="The pool could not read whether a payout address was saved from the dashboard, so it is using the one in config.toml. Open Settings to check it.">&#9888; Check payout address</button>
     <button id="node-pill" title="No fresh block template from bitcoind. See the Network section.">&#9888; Node stale</button>
     <a id="store-pill" href="https://cbyam.github.io/solo-pool-rs/docs/faq.html#stats-not-saving" target="_blank" rel="noopener">&#9888; Stats not saving</a>
   </div>
@@ -1223,6 +1228,14 @@ tr:last-child td { border-bottom: none; }
   <div id="settings-paused" class="paused-banner" hidden>
     Mining is paused: the payout address is not valid for the node&rsquo;s network.
     No jobs are built until a valid address is saved.
+  </div>
+  <div id="settings-address-unknown" class="paused-banner" hidden>
+    The stats database could not be read at startup, so the pool does not know
+    whether a payout address was saved here before. It is using the address in
+    config.toml.
+    <span id="settings-address-advice"></span>
+    Once the database is fixed and the pool has restarted, check the address
+    here again.
   </div>
   <p class="settings-note">
     Saving validates the address against the node&rsquo;s network, then broadcasts
@@ -1931,12 +1944,26 @@ function renderPolicy(d) {
 
 // Stats database health: the pool keeps mining without it, so the only sign
 // of a broken store would otherwise be a found block missing after a restart.
+let storeError = '';
+let poolStart = 0;
+let recheckAddress = false;
 function renderStore(d) {
   const pill = document.getElementById('store-pill');
   const err = d.stats_store_error || '';
+  // A page left open across a pool restart has to look again at whether the
+  // payout address is known and valid. Repeats until the fetch works.
+  // Uptime alone can miss a restart that falls between two polls; the start
+  // time it implies cannot. The margin absorbs rounding and slow responses.
+  const start = Date.now() / 1000 - d.uptime_secs;
+  if (err !== storeError || Math.abs(start - poolStart) > 3) recheckAddress = true;
+  // While the warning shows, a save from another device can settle it.
+  if (document.getElementById('address-pill').classList.contains('show')) recheckAddress = true;
+  storeError = err;
+  poolStart = start;
+  if (recheckAddress) recheckAddressState();
   pill.classList.toggle('show', !!err);
   pill.title = err
-    ? 'The stats database is not saving (' + err + '). Mining is unaffected; found blocks, the round and best shares will not survive a restart until it is fixed. Click for what to check.'
+    ? 'The stats database is not saving (' + err + '). Mining continues, but found blocks, the round, best shares and a newly saved payout address will not survive a restart until it is fixed. Click for what to check.'
     : '';
 }
 
@@ -2280,6 +2307,30 @@ function updateNetBadge(network) {
   }
 }
 
+// The payout address warnings: pills and banners, without touching the form.
+function showAddressState(s) {
+  document.getElementById('settings-paused').hidden = s.address_valid;
+  document.getElementById('paused-pill').classList.toggle('show', !s.address_valid);
+  // With no usable address at all, "mining paused" is the message.
+  const unknown = !!s.saved_address_error && s.address_valid;
+  document.getElementById('settings-address-unknown').hidden = !unknown;
+  document.getElementById('address-pill').classList.toggle('show', unknown);
+  document.getElementById('settings-address-advice').textContent = s.editable
+    ? 'In use now: ' + s.coinbase_address + '. If that is not the one you want, enter the right one and save.'
+    : 'In use now: ' + s.coinbase_address + '. Editing is disabled here, so if that is not the one you want, change it in config.toml and restart the pool.';
+}
+
+async function recheckAddressState() {
+  try {
+    const resp = await fetch('/api/settings');
+    if (!resp.ok) return;
+    showAddressState(await resp.json());
+    recheckAddress = false;
+  } catch (e) {
+    console.error('Settings fetch error:', e);
+  }
+}
+
 async function loadSettings() {
   try {
     const resp = await fetch('/api/settings');
@@ -2288,15 +2339,17 @@ async function loadSettings() {
     document.getElementById('set-address').value = s.coinbase_address;
     document.getElementById('set-network').value = s.network;
     updateNetBadge(s.network);
-    document.getElementById('settings-paused').hidden = s.address_valid;
-    document.getElementById('paused-pill').classList.toggle('show', !s.address_valid);
+    showAddressState(s);
     const note = document.getElementById('settings-persist-note');
+    note.textContent = '';
     if (!s.editable) {
       document.getElementById('set-address').disabled = true;
       document.getElementById('settings-save').disabled = true;
       note.textContent = 'Editing is disabled ([metrics] allow_runtime_settings = false).';
     } else if (!s.persisted) {
-      note.textContent = 'No stats database is configured, so changes apply until the next restart only.';
+      note.textContent = storeError
+        ? 'The stats database could not be opened, so changes apply until the next restart only.'
+        : 'No stats database is configured, so changes apply until the next restart only.';
     }
   } catch (e) {
     console.error('Settings fetch error:', e);
@@ -2322,10 +2375,12 @@ document.getElementById('settings-form').addEventListener('submit', async ev => 
     if (resp.ok && body.ok) {
       msg.textContent = body.persisted
         ? 'Saved — new jobs pay this address.'
-        : 'Applied (not persisted: no stats DB) — new jobs pay this address.';
+        : 'Applied, but not saved to the stats database. New jobs pay this address, but a restart may bring the old one back.';
       msg.style.color = 'var(--ok)';
       document.getElementById('settings-paused').hidden = true;
       document.getElementById('paused-pill').classList.remove('show');
+      document.getElementById('settings-address-unknown').hidden = true;
+      document.getElementById('address-pill').classList.remove('show');
     } else {
       msg.textContent = body.error || ('Save failed (HTTP ' + resp.status + ')');
       msg.style.color = 'var(--bad)';
@@ -2365,6 +2420,7 @@ const settingsModal = document.getElementById('settings-modal');
 function openSettings() { loadSettings(); settingsModal.showModal(); }
 document.getElementById('open-settings').addEventListener('click', openSettings);
 document.getElementById('paused-pill').addEventListener('click', openSettings);
+document.getElementById('address-pill').addEventListener('click', openSettings);
 document.getElementById('node-pill').addEventListener('click', () => {
   document.getElementById('network').scrollIntoView({ behavior: 'smooth' });
 });

@@ -21,7 +21,7 @@
 use bitcoin::{address::NetworkUnchecked, Address, Network};
 use parking_lot::RwLock;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 struct AddressState {
     address: String,
@@ -33,6 +33,10 @@ pub struct RuntimeSettings {
     /// "mainnet" | "testnet" | "testnet4" | "signet" | "regtest" — node-derived, immutable.
     network: String,
     state: RwLock<AddressState>,
+    /// Why an address saved from the dashboard could not be read at boot.
+    /// While set, the pool pays the config.toml address without knowing
+    /// whether another one was saved. Cleared by the next dashboard save.
+    saved_address_error: RwLock<Option<String>>,
 }
 
 impl RuntimeSettings {
@@ -76,6 +80,7 @@ impl RuntimeSettings {
                 address: pool_cfg.coinbase_address.clone(),
                 valid,
             }),
+            saved_address_error: RwLock::new(None),
         }))
     }
 
@@ -97,6 +102,26 @@ impl RuntimeSettings {
                 self.network
             ),
         }
+    }
+
+    /// The stats database could not say whether an address was saved from the
+    /// dashboard. Mining goes on with the config.toml address, since a broken
+    /// database must not stop it, but the operator has to know: it may not be
+    /// the address they chose.
+    pub fn saved_address_unreadable(&self, reason: String) {
+        error!(
+            address = %self.coinbase_address(),
+            "Could not read whether a payout address was saved from the dashboard ({reason}). \
+             Using coinbase_address from config.toml. If a different address was \
+             saved, set it again in the dashboard (Settings), then fix the stats \
+             database, restart, and check the address once more"
+        );
+        *self.saved_address_error.write() = Some(reason);
+    }
+
+    /// Why the saved payout address is unknown, or `None` when it is not.
+    pub fn saved_address_error(&self) -> Option<String> {
+        self.saved_address_error.read().clone()
     }
 
     /// Why mining is paused, or `None` when the payout address is usable.
@@ -124,6 +149,7 @@ impl RuntimeSettings {
             address: address.to_string(),
             valid: true,
         };
+        *self.saved_address_error.write() = None;
         Ok(())
     }
 
@@ -271,6 +297,21 @@ mod tests {
         assert_eq!(s.valid_coinbase_address(), Some(mainnet.clone()));
         s.apply_persisted(None);
         assert_eq!(s.valid_coinbase_address(), Some(mainnet));
+    }
+
+    #[test]
+    fn an_unreadable_saved_address_is_reported_until_one_is_saved() {
+        let mainnet = addr_for(Network::Bitcoin);
+        let s = RuntimeSettings::new(&pool_cfg(&mainnet, None), "main").unwrap();
+        assert_eq!(s.saved_address_error(), None);
+        s.saved_address_unreadable("unable to open database file".into());
+        // A broken database never stops mining.
+        assert_eq!(s.valid_coinbase_address(), Some(mainnet.clone()));
+        assert!(s.saved_address_error().is_some());
+        assert!(s.update("not-an-address").is_err());
+        assert!(s.saved_address_error().is_some());
+        s.update(&mainnet).unwrap();
+        assert_eq!(s.saved_address_error(), None);
     }
 
     /// The Umbrel case: config.toml ships a placeholder and the real address

@@ -6,7 +6,7 @@
 use crate::mining::vardiff::ShareHistory;
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
@@ -26,6 +26,9 @@ const IDLE_WORKER_EVICT_SECS: u64 = 86_400;
 /// the highest difficulties. Bounds boot-time load and dashboard growth; a solo
 /// operator's real fleet is far below this.
 const MAX_WORKER_BEST_SHARES: usize = 512;
+
+/// Worker name recorded for a block credited by the boot-time replay.
+const REPLAYED_BLOCK_WORKER: &str = "unknown";
 
 /// The trailing windows (seconds) behind the 60s / 10m / 3h / 24h hashrate
 /// estimates. Must match the windows the session loops pass to
@@ -184,10 +187,87 @@ fn get_u64(row: &rusqlite::Row<'_>, idx: usize) -> Result<u64, rusqlite::Error> 
 
 struct StatsStore {
     conn: Mutex<Connection>,
-    /// The most recent write failure, cleared by the next routine write that
-    /// succeeds. Surfaced on the dashboard: a store that stops accepting
-    /// writes silently loses found blocks, the round and the best shares.
+    /// The most recent write failure. Surfaced on the dashboard: a store that
+    /// stops accepting writes silently loses found blocks, the round and the
+    /// best shares. Cleared by a routine write that succeeds, but only while
+    /// no record is missing from disk (see `lost_records`).
     write_error: Mutex<Option<String>>,
+    /// How many record writes (found block, round, best values, setting) have
+    /// failed, and the count that the last complete rewrite covered. While
+    /// they differ, something held in memory is not on disk.
+    lost_records: AtomicU64,
+    rewritten_records: AtomicU64,
+    /// Settings whose write failed, waiting for the rewrite. Locked only while
+    /// `conn` is held, so a newer save cannot be overwritten by an older one.
+    unsaved_settings: Mutex<BTreeMap<String, String>>,
+}
+
+/// The single-row values of a record rewrite, read while the connection is
+/// locked (see `StatsStore::rewrite_records`).
+struct LiveRecords {
+    best_share_difficulty: u64,
+    best_hashrate_hps: f64,
+    round_work: f64,
+    round_start_ts: u64,
+}
+
+const INSERT_FOUND_BLOCK: &str = "INSERT OR IGNORE INTO found_blocks
+     (hash, height, worker, ts, round_work, network_difficulty)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const UPSERT_WORKER_BEST: &str =
+    "INSERT INTO worker_best_shares (worker, best_share_difficulty) VALUES (?1, ?2)
+     ON CONFLICT(worker) DO UPDATE SET best_share_difficulty = excluded.best_share_difficulty
+     WHERE excluded.best_share_difficulty > worker_best_shares.best_share_difficulty";
+const UPSERT_SETTING: &str = "INSERT INTO settings (key, value) VALUES (?1, ?2)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+
+fn insert_found_block_row(conn: &Connection, block: &FoundBlock) -> Result<(), rusqlite::Error> {
+    conn.prepare_cached(INSERT_FOUND_BLOCK)?.execute(params![
+        block.hash,
+        db_u64(block.height),
+        block.worker,
+        db_u64(block.ts),
+        block.round_work,
+        block.network_difficulty
+    ])?;
+    Ok(())
+}
+
+/// Read one setting. No row is `Ok(None)`; a failed read is an error, so the
+/// caller can tell "never saved" from "cannot tell".
+fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+}
+
+/// Read one setting from a database the store could not be opened on. A
+/// read-only connection gets past what usually stops the store: a file or
+/// filesystem the pool cannot write, a full disk, another program's write
+/// lock, or a damaged row in some other table.
+fn read_setting_read_only(path: &str, key: &str) -> Result<Option<String>, rusqlite::Error> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // A first start on a full disk leaves a database without tables. Nothing
+    // was ever saved in it.
+    let has_settings = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_settings {
+        return Ok(None);
+    }
+    read_setting(&conn, key)
 }
 
 impl StatsStore {
@@ -203,8 +283,25 @@ impl StatsStore {
         *err = Some(msg);
     }
 
-    /// Clear a recorded failure after a routine write went through.
+    /// Record a failed write of something that must reach the disk later: it
+    /// stays reported until `rewrite_records` has written it.
+    fn record_lost(&self, msg: String) {
+        self.lost_records.fetch_add(1, Ordering::SeqCst);
+        self.failed(msg);
+    }
+
+    /// Whether a record held in memory is missing from disk.
+    fn has_lost_records(&self) -> bool {
+        self.lost_records.load(Ordering::SeqCst) != self.rewritten_records.load(Ordering::SeqCst)
+    }
+
+    /// Clear a recorded failure after a write went through. Does nothing while
+    /// a record is missing from disk: this write succeeding does not mean that
+    /// one was saved.
     fn succeeded(&self) {
+        if self.has_lost_records() {
+            return;
+        }
         let mut err = self.write_error.lock();
         if err.take().is_some() {
             info!("Stats store writes recovered");
@@ -310,6 +407,9 @@ impl StatsStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_error: Mutex::new(None),
+            lost_records: AtomicU64::new(0),
+            rewritten_records: AtomicU64::new(0),
+            unsaved_settings: Mutex::new(BTreeMap::new()),
         };
         // Enforce the row cap at boot so an attacker-inflated table from a
         // previous run is trimmed before load_values pulls it into RAM.
@@ -317,26 +417,22 @@ impl StatsStore {
         Ok(store)
     }
 
-    fn get_setting(&self, key: &str) -> Option<String> {
-        self.conn
-            .lock()
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![key],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
+    fn get_setting(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
+        read_setting(&self.conn.lock(), key)
     }
 
     fn set_setting(&self, key: &str, value: &str) -> bool {
-        match self.conn.lock().execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        ) {
-            Ok(_) => true,
+        let conn = self.conn.lock();
+        match conn.execute(UPSERT_SETTING, params![key, value]) {
+            Ok(_) => {
+                self.unsaved_settings.lock().remove(key);
+                true
+            }
             Err(e) => {
-                self.failed(format!("Failed to persist setting {key}: {e}"));
+                self.unsaved_settings
+                    .lock()
+                    .insert(key.to_string(), value.to_string());
+                self.record_lost(format!("Failed to persist setting {key}: {e}"));
                 false
             }
         }
@@ -406,25 +502,81 @@ impl StatsStore {
             params![round_work, db_u64(round_start_ts)],
         ) {
             Ok(_) => self.succeeded(),
-            Err(e) => self.failed(format!("Failed to persist round state: {e}")),
+            Err(e) => self.record_lost(format!("Failed to persist round state: {e}")),
         }
     }
 
     fn insert_found_block(&self, block: &FoundBlock) {
-        if let Err(e) = self.conn.lock().execute(
-            "INSERT OR IGNORE INTO found_blocks
-             (hash, height, worker, ts, round_work, network_difficulty)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                block.hash,
-                db_u64(block.height),
-                block.worker,
-                db_u64(block.ts),
-                block.round_work,
-                block.network_difficulty
-            ],
-        ) {
-            self.failed(format!("Failed to persist found block {}: {e}", block.hash));
+        let res = insert_found_block_row(&self.conn.lock(), block);
+        if let Err(e) = res {
+            self.record_lost(format!("Failed to persist found block {}: {e}", block.hash));
+        }
+    }
+
+    fn has_found_block(&self, hash: &str) -> bool {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT 1 FROM found_blocks WHERE hash = ?1",
+                params![hash],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
+    /// Write every record again from memory, in one transaction, after some
+    /// write of them failed. `lost` is `lost_records` as read before the
+    /// caller copied `blocks` and `workers`: memory is always updated before
+    /// the write is attempted, so those copies hold everything lost up to it.
+    ///
+    /// `live` is called with the connection locked. A concurrent update that
+    /// already reached the disk is then included, and one that has not waits
+    /// for the lock and lands after this.
+    fn rewrite_records(
+        &self,
+        lost: u64,
+        blocks: &[FoundBlock],
+        workers: &[(String, u64)],
+        live: impl FnOnce() -> LiveRecords,
+    ) {
+        let mut conn = self.conn.lock();
+        let mut unsaved = self.unsaved_settings.lock();
+        let written = (|| -> Result<(), rusqlite::Error> {
+            let tx = conn.transaction()?;
+            for block in blocks {
+                insert_found_block_row(&tx, block)?;
+            }
+            for (worker, difficulty) in workers {
+                tx.prepare_cached(UPSERT_WORKER_BEST)?
+                    .execute(params![worker, db_u64(*difficulty)])?;
+            }
+            for (key, value) in unsaved.iter() {
+                tx.execute(UPSERT_SETTING, params![key, value])?;
+            }
+            // The best hashrate has no monotonic guard here: the failed write
+            // may have been the operator's reset, which lowers it.
+            let live = live();
+            tx.execute(
+                "UPDATE pool_stats SET
+                   best_share_difficulty = MAX(best_share_difficulty, ?1),
+                   best_hashrate_hps = ?2, round_work = ?3, round_start_ts = ?4
+                 WHERE id = 1",
+                params![
+                    db_u64(live.best_share_difficulty),
+                    live.best_hashrate_hps,
+                    live.round_work,
+                    db_u64(live.round_start_ts)
+                ],
+            )?;
+            tx.commit()
+        })();
+        match written {
+            Ok(()) => {
+                unsaved.clear();
+                self.rewritten_records.fetch_max(lost, Ordering::SeqCst);
+                self.succeeded();
+            }
+            Err(e) => self.failed(format!("Failed to rewrite unsaved records: {e}")),
         }
     }
 
@@ -438,7 +590,7 @@ impl StatsStore {
              WHERE id = 1 AND ?1 > best_share_difficulty",
             params![db_u64(difficulty)],
         ) {
-            self.failed(format!("Failed to persist best_share_difficulty: {e}"));
+            self.record_lost(format!("Failed to persist best_share_difficulty: {e}"));
         }
     }
 
@@ -448,7 +600,7 @@ impl StatsStore {
              WHERE id = 1 AND ?1 > best_hashrate_hps",
             params![hps],
         ) {
-            self.failed(format!("Failed to persist best_hashrate_hps: {e}"));
+            self.record_lost(format!("Failed to persist best_hashrate_hps: {e}"));
         }
     }
 
@@ -461,7 +613,7 @@ impl StatsStore {
             "UPDATE pool_stats SET best_hashrate_hps = ?1 WHERE id = 1",
             params![hps],
         ) {
-            self.failed(format!("Failed to reset best_hashrate_hps: {e}"));
+            self.record_lost(format!("Failed to reset best_hashrate_hps: {e}"));
         }
     }
 
@@ -559,13 +711,14 @@ impl StatsStore {
     }
 
     fn set_worker_best_share(&self, worker: &str, difficulty: u64) {
-        if let Err(e) = self.conn.lock().execute(
-            "INSERT INTO worker_best_shares (worker, best_share_difficulty) VALUES (?1, ?2)
-             ON CONFLICT(worker) DO UPDATE SET best_share_difficulty = excluded.best_share_difficulty
-             WHERE excluded.best_share_difficulty > worker_best_shares.best_share_difficulty",
-            params![worker, db_u64(difficulty)],
-        ) {
-            self.failed(format!("Failed to persist worker_best_share for {worker}: {e}"));
+        if let Err(e) = self
+            .conn
+            .lock()
+            .execute(UPSERT_WORKER_BEST, params![worker, db_u64(difficulty)])
+        {
+            self.record_lost(format!(
+                "Failed to persist worker_best_share for {worker}: {e}"
+            ));
         }
     }
 }
@@ -673,6 +826,9 @@ pub struct PoolStats {
     /// runs without persistence rather than refusing to mine, and the
     /// dashboard shows this until the next restart.
     store_open_error: Option<String>,
+    /// The configured database path, for reading a setting when the store
+    /// could not be opened.
+    store_path: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -715,8 +871,9 @@ pub struct WorkerState {
 
 impl PoolStats {
     pub fn new_with_store(stats_db_path: Option<String>) -> Arc<Self> {
-        let (store, loaded, store_open_error) = match stats_db_path.filter(|p| !p.is_empty()) {
-            Some(path) => match StatsStore::open(&path) {
+        let store_path = stats_db_path.filter(|p| !p.is_empty());
+        let (store, loaded, store_open_error) = match &store_path {
+            Some(path) => match StatsStore::open(path) {
                 Ok(store) => match store.load_values() {
                     Ok(loaded) => (Some(store), loaded, None),
                     Err(e) => {
@@ -785,6 +942,7 @@ impl PoolStats {
             start_time: Instant::now(),
             store,
             store_open_error,
+            store_path,
         })
     }
 
@@ -922,32 +1080,126 @@ impl PoolStats {
     /// and the network difficulty at this moment are stored with the block,
     /// and a new round opens now. Runs after `submitblock` has succeeded,
     /// never on the path to it.
-    pub fn block_found(&self, worker: &str, hash: &str, height: u64) {
-        // Inline success and the background retrier both credit; the same
-        // block must not close two rounds or count twice.
-        if self.found_blocks.lock().iter().any(|b| b.hash == hash) {
-            return;
-        }
-        let now = Self::now_secs();
-        let round_work = f64::from_bits(self.round_work.swap(0f64.to_bits(), Ordering::Relaxed));
-        let block = FoundBlock {
+    /// Returns false if the block was already counted.
+    pub fn block_found(&self, worker: &str, hash: &str, height: u64) -> bool {
+        let network_difficulty = f64::from_bits(self.network_difficulty.load(Ordering::Relaxed));
+        self.credit_block(worker, hash, height, None, network_difficulty)
+    }
+
+    /// Record a block found by an earlier run whose submission was only
+    /// confirmed by the boot-time replay. `found_ts` and `network_difficulty`
+    /// come from its header: it was found some time ago, and this process may
+    /// not have built a job yet. The archive does not say which worker found
+    /// it. Returns false if the block was already counted.
+    pub fn replayed_block_found(
+        &self,
+        hash: &str,
+        height: u64,
+        found_ts: u64,
+        network_difficulty: f64,
+    ) -> bool {
+        self.credit_block(
+            REPLAYED_BLOCK_WORKER,
+            hash,
             height,
-            hash: hash.to_string(),
-            worker: worker.to_string(),
-            ts: now,
-            round_work,
-            network_difficulty: f64::from_bits(self.network_difficulty.load(Ordering::Relaxed)),
+            Some(found_ts),
+            network_difficulty,
+        )
+    }
+
+    fn credit_block(
+        &self,
+        worker: &str,
+        hash: &str,
+        height: u64,
+        replayed_ts: Option<u64>,
+        network_difficulty: f64,
+    ) -> bool {
+        let now = Self::now_secs();
+        let ts = replayed_ts.map_or(now, |ts| ts.min(now));
+        let (block, newest) = {
+            let mut blocks = self.found_blocks.lock();
+            // Inline success, the background retrier and the boot replay all
+            // credit; the same block must not close two rounds or count twice.
+            if blocks.iter().any(|b| b.hash == hash) {
+                return false;
+            }
+            // A replayed block can be older than one already counted. That
+            // later block closed the round, so this one closes nothing.
+            // A live block is always the newest, whatever the clock said when
+            // the others were recorded.
+            let at = match replayed_ts {
+                Some(_) => blocks.iter().position(|b| b.ts > ts),
+                None => None,
+            }
+            .unwrap_or(blocks.len());
+            let newest = at == blocks.len();
+            let round_work = if newest {
+                f64::from_bits(self.round_work.swap(0f64.to_bits(), Ordering::Relaxed))
+            } else {
+                0.0
+            };
+            let block = FoundBlock {
+                height,
+                hash: hash.to_string(),
+                worker: worker.to_string(),
+                ts,
+                round_work,
+                network_difficulty,
+            };
+            blocks.insert(at, block.clone());
+            (block, newest)
         };
         self.blocks_found.fetch_add(1, Ordering::Relaxed);
-        *self.last_block_worker.lock() = Some(worker.to_string());
-        *self.last_block_hash.lock() = Some(hash.to_string());
-        self.last_block_ts.store(now, Ordering::Relaxed);
-        self.round_start_ts.store(now, Ordering::Relaxed);
-        self.found_blocks.lock().push(block.clone());
+        if newest {
+            *self.last_block_worker.lock() = Some(worker.to_string());
+            *self.last_block_hash.lock() = Some(hash.to_string());
+            self.last_block_ts.store(ts, Ordering::Relaxed);
+            // Now, also for a replayed block: the work counted from here on
+            // starts from zero, and the start has to match it.
+            self.round_start_ts.store(now, Ordering::Relaxed);
+        }
         if let Some(store) = &self.store {
             store.insert_found_block(&block);
-            store.set_round(0.0, now);
+            if newest {
+                store.set_round(0.0, now);
+            }
         }
+        true
+    }
+
+    /// Whether a counted block will still be counted after a restart: it is in
+    /// the database, or there is no database configured to put it in.
+    pub fn found_block_on_disk(&self, hash: &str) -> bool {
+        match &self.store {
+            Some(store) => store.has_found_block(hash),
+            None => self.store_open_error.is_none(),
+        }
+    }
+
+    /// If any record write has failed, write them all again from memory. The
+    /// dashboard's alarm stays up until this succeeds. Costs two atomic loads
+    /// when nothing is missing.
+    pub fn rewrite_lost_records(&self) {
+        let Some(store) = &self.store else { return };
+        let lost = store.lost_records.load(Ordering::SeqCst);
+        if !store.has_lost_records() {
+            return;
+        }
+        // Copied before the connection is locked: the share path holds a
+        // worker's map entry while it waits for the connection.
+        let blocks = self.found_blocks.lock().clone();
+        let workers: Vec<(String, u64)> = self
+            .worker_best_shares
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
+        store.rewrite_records(lost, &blocks, &workers, || LiveRecords {
+            best_share_difficulty: self.best_share_difficulty.load(Ordering::Relaxed),
+            best_hashrate_hps: f64::from_bits(self.best_hashrate_hps.load(Ordering::Relaxed)),
+            round_work: f64::from_bits(self.round_work.load(Ordering::Relaxed)),
+            round_start_ts: self.round_start_ts.load(Ordering::Relaxed),
+        });
     }
 
     /// Persist the running round work. Called from the periodic snapshot
@@ -1245,7 +1497,9 @@ impl PoolStats {
     /// rows older than the longest window. Called from the background flush
     /// task and once more at shutdown. A failed write drops the batch: the
     /// log is an estimate input, and holding it would only grow the buffer.
+    /// Records are different: this also writes again any that failed.
     pub fn flush_share_log(&self) {
+        self.rewrite_lost_records();
         let Some(store) = &self.store else {
             return;
         };
@@ -1362,13 +1616,22 @@ impl PoolStats {
         }
     }
 
-    /// Read a persisted runtime setting (dashboard Settings page).
-    pub fn load_setting(&self, key: &str) -> Option<String> {
-        self.store.as_ref().and_then(|s| s.get_setting(key))
+    /// Read a persisted runtime setting (dashboard Settings page). `Ok(None)`
+    /// means it was never saved, or that no stats database is configured. An
+    /// error means it may have been saved and cannot be read. When the store
+    /// did not open, the file is still tried read-only.
+    pub fn load_setting(&self, key: &str) -> Result<Option<String>, String> {
+        match (&self.store, &self.store_path) {
+            (Some(store), _) => store.get_setting(key),
+            (None, Some(path)) => read_setting_read_only(path, key),
+            (None, None) => Ok(None),
+        }
+        .map_err(|e| e.to_string())
     }
 
-    /// Persist a runtime setting. Returns false when no stats DB is configured
-    /// (the value still applies in memory but won't survive a restart).
+    /// Persist a runtime setting. Returns false when it is not on disk: no
+    /// stats database, or the write failed. The value still applies in memory,
+    /// and a failed write is tried again with the other lost records.
     pub fn save_setting(&self, key: &str, value: &str) -> bool {
         self.store
             .as_ref()
@@ -2081,6 +2344,185 @@ mod tests {
         store.set_round(1.0, 1);
         assert_eq!(stats.snapshot().stats_store_error, None);
         std::fs::remove_file(db_path).ok();
+    }
+
+    /// Make writes of the records fail while everything else still works, the
+    /// way a brief lock or a full disk hits one write and not the next.
+    fn break_record_writes(db_path: &str) {
+        Connection::open(db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER t1 BEFORE INSERT ON found_blocks
+                   BEGIN SELECT RAISE(ABORT, 'broken'); END;
+                 CREATE TRIGGER t2 BEFORE INSERT ON worker_best_shares
+                   BEGIN SELECT RAISE(ABORT, 'broken'); END;
+                 CREATE TRIGGER t3 BEFORE INSERT ON settings
+                   BEGIN SELECT RAISE(ABORT, 'broken'); END;
+                 CREATE TRIGGER t4 BEFORE UPDATE OF best_share_difficulty, best_hashrate_hps
+                   ON pool_stats BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+            )
+            .unwrap();
+    }
+
+    fn mend_record_writes(db_path: &str) {
+        Connection::open(db_path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER t1; DROP TRIGGER t2; DROP TRIGGER t3; DROP TRIGGER t4;")
+            .unwrap();
+    }
+
+    #[test]
+    fn records_lost_to_a_failed_write_are_written_again() {
+        let db_path = make_temp_db();
+        let stats = PoolStats::new_with_store(Some(db_path.clone()));
+        break_record_writes(&db_path);
+        stats.share_accepted(900, 10);
+        stats.worker_share_accepted("axe", 900);
+        stats.block_found("axe", "aa", 100);
+        assert!(!stats.save_setting("coinbase_address", "old"));
+        assert!(!stats.save_setting("coinbase_address", "new"));
+
+        // Other writes still go through. They must not clear the alarm.
+        stats.log_share("axe", 10);
+        stats.flush_share_log();
+        stats.record_hashrate_snapshot();
+        assert!(
+            stats.store_error().is_some(),
+            "a found block is missing from disk and nothing says so"
+        );
+
+        mend_record_writes(&db_path);
+        stats.flush_share_log();
+        assert_eq!(stats.store_error(), None);
+        drop(stats);
+
+        let stats = PoolStats::new_with_store(Some(db_path.clone()));
+        let snap = stats.snapshot();
+        assert_eq!(snap.blocks_found, 1);
+        assert_eq!(snap.last_block_worker, "axe");
+        assert_eq!(snap.found_blocks[0].round_work, 10.0);
+        assert_eq!(snap.best_share_difficulty, 900);
+        assert_eq!(*stats.worker_best_shares.get("axe").unwrap(), 900);
+        assert_eq!(
+            stats.load_setting("coinbase_address"),
+            Ok(Some("new".to_string()))
+        );
+        std::fs::remove_file(db_path).ok();
+    }
+
+    #[test]
+    fn a_failed_best_hashrate_reset_is_written_again() {
+        let db_path = make_temp_db();
+        let stats = PoolStats::new_with_store(Some(db_path.clone()));
+        stats.update_worker_hashrate("w", 5.0, 5.0, 5.0, 5.0);
+        break_record_writes(&db_path);
+        stats.reset_best_hashrate();
+        mend_record_writes(&db_path);
+        stats.flush_share_log();
+        drop(stats);
+        let stats = PoolStats::new_with_store(Some(db_path.clone()));
+        assert_eq!(stats.snapshot().best_hashrate_hps, 0.0);
+        std::fs::remove_file(db_path).ok();
+    }
+
+    #[test]
+    fn a_setting_saved_after_a_failed_save_is_not_overwritten_by_it() {
+        let db_path = make_temp_db();
+        let stats = PoolStats::new_with_store(Some(db_path.clone()));
+        break_record_writes(&db_path);
+        assert!(!stats.save_setting("coinbase_address", "old"));
+        mend_record_writes(&db_path);
+        assert!(stats.save_setting("coinbase_address", "new"));
+        stats.flush_share_log();
+        assert_eq!(stats.store_error(), None);
+        assert_eq!(
+            stats.load_setting("coinbase_address"),
+            Ok(Some("new".to_string()))
+        );
+        std::fs::remove_file(db_path).ok();
+    }
+
+    #[test]
+    fn a_replayed_block_is_counted_once_and_in_order() {
+        let db_path = make_temp_db();
+        let stats = PoolStats::new_with_store(Some(db_path.clone()));
+        stats.share_accepted(10, 10);
+        let now = PoolStats::now_secs();
+        assert!(stats.replayed_block_found("bb", 101, now - 50, 7.0));
+        assert!(!stats.replayed_block_found("bb", 101, now - 50, 7.0));
+        stats.share_accepted(3, 3);
+        let round_start = stats.snapshot().round_start_ts;
+        assert!(round_start >= now, "the open round starts with its work");
+        // Older than a block already counted: it joins the list, and neither
+        // the last block nor the running round changes.
+        assert!(stats.replayed_block_found("aa", 100, now - 90, 7.0));
+
+        stats.persist_round_state();
+        for stats in [stats, PoolStats::new_with_store(Some(db_path.clone()))] {
+            let snap = stats.snapshot();
+            assert_eq!(snap.blocks_found, 2);
+            assert_eq!(snap.last_block_hash, "bb");
+            assert_eq!(snap.last_block_ts, now - 50);
+            assert_eq!(snap.last_block_worker, REPLAYED_BLOCK_WORKER);
+            assert_eq!(snap.round_work, 3.0);
+            let rows: Vec<_> = snap
+                .found_blocks
+                .iter()
+                .map(|b| (b.hash.as_str(), b.round_work))
+                .collect();
+            assert_eq!(rows, [("aa", 0.0), ("bb", 10.0)]);
+        }
+        std::fs::remove_file(db_path).ok();
+    }
+
+    #[test]
+    fn a_live_block_closes_the_round_even_behind_a_future_timestamp() {
+        let stats = PoolStats::new_with_store(None);
+        stats.block_found("w", "ahead", 1);
+        // Recorded while the host clock ran an hour fast.
+        stats.found_blocks.lock()[0].ts += 3600;
+        stats.share_accepted(5, 5);
+        stats.block_found("w", "new", 2);
+        let snap = stats.snapshot();
+        assert_eq!(snap.last_block_hash, "new");
+        assert_eq!(snap.round_work, 0.0);
+        assert_eq!(snap.found_blocks[1].round_work, 5.0);
+    }
+
+    #[test]
+    fn a_saved_setting_is_read_even_when_the_store_does_not_open() {
+        let db_path = make_temp_db();
+        let stats = PoolStats::new_with_store(Some(db_path.clone()));
+        assert_eq!(stats.load_setting("coinbase_address"), Ok(None));
+        assert!(stats.save_setting("coinbase_address", "saved"));
+        drop(stats);
+        // A damaged value elsewhere makes the store unusable.
+        Connection::open(&db_path)
+            .unwrap()
+            .execute("UPDATE pool_stats SET best_share_difficulty = -1", [])
+            .unwrap();
+        let stats = PoolStats::new_with_store(Some(db_path.clone()));
+        assert!(!stats.has_store());
+        assert_eq!(
+            stats.load_setting("coinbase_address"),
+            Ok(Some("saved".to_string()))
+        );
+        std::fs::remove_file(db_path).ok();
+
+        // An empty file proves nothing was saved. The store is kept from
+        // opening here by asking for the read directly.
+        let empty = make_temp_db();
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(read_setting_read_only(&empty, "coinbase_address"), Ok(None));
+        std::fs::remove_file(empty).ok();
+
+        // Nothing to read is an error, never "no address was saved".
+        let gone = PoolStats::new_with_store(Some(
+            "/nonexistent-dir-for-solo-pool-test/pool_stats.sqlite".into(),
+        ));
+        assert!(gone.load_setting("coinbase_address").is_err());
+        let none = PoolStats::new_with_store(None);
+        assert_eq!(none.load_setting("coinbase_address"), Ok(None));
     }
 
     #[test]

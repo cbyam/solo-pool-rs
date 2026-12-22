@@ -27,6 +27,27 @@ a new capability bumps the **minor** version, and everything else bumps the
   on the old tip until the next 30 s refresh. The pool now tries again after
   1 s, then 2 s, 4 s and so on, up to every 30 s. In earlier releases the
   second report of the same block usually hid this.
+- A found block, best share or saved payout address whose database write
+  failed was never written again, and the next successful write of anything
+  cleared "Stats not saving". The record then disappeared at the next
+  restart. The pool now writes all records again from memory every 10 s
+  until that succeeds, and the warning stays up until then.
+- A found block that the node only confirmed through the replay at startup
+  was never counted: it was missing from the block count, the last-block
+  card and `pool_blocks_found_total`. It is now credited with the time in its
+  header, under the worker name `unknown`, since the archive does not record
+  the worker. Its file stays in `found_block_dir` until the database has the
+  block. A block that reached the node late, at startup or through the
+  background retry, and lost its height to another block is not counted.
+- When the stats database could not be opened at startup, a payout address
+  saved from the dashboard was dropped without a word and the pool paid
+  `coinbase_address` from `config.toml`. The pool now reads the saved address
+  through a read-only connection in that case, which covers a read-only
+  file, a full disk, a write lock and damage elsewhere in the file. If the
+  address still cannot be read, mining continues on the `config.toml`
+  address, the log has an error naming it, and the dashboard shows **Check
+  payout address**. `/api/settings` gains `saved_address_error` (null when
+  there is no problem).
 
 ### Changed
 - ZMQ notifications now use the pure-Rust `zeromq` crate instead of libzmq

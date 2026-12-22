@@ -107,21 +107,6 @@ promise, so the shape gets its own review before it ships.
   - `SubmitSharesExtended.channel_id` is decoded and ignored. Harmless while a
     session serves one channel, but it stops being harmless combined with the
     item above.
-- [ ] **Found blocks and best shares can be lost to a failed write.** From the
-  2026-12-21 review. A `found_blocks` or best-share write that fails is never
-  tried again, and the next successful write of anything clears "Stats not
-  saving" (`stats.rs`). Write them again from memory on the periodic snapshot,
-  and clear the alarm only after that succeeds.
-- [ ] **A block accepted by the boot replay is never counted.**
-  `replay_archived_blocks` (`engine.rs`) skips the stats credit on the grounds
-  that most replays were counted before the restart, but every credited path
-  moves the file out of the replay directory. Call `block_found`, which
-  already ignores a known hash. The archive name lacks the worker.
-- [ ] **The payout address falls back to `config.toml` when the stats database
-  will not open.** An address saved in the dashboard lives only in that
-  database, so the pool mines to the configured one until a restart, and
-  "Stats not saving" says mining is unaffected. Say it in the log, the pill
-  and the Settings page, and consider retrying the open.
 - [ ] **A payout address change can be held or go out unclean.** A held
   template (enforce mode) or a failed `getblocktemplate` during
   `force_refresh` drops the clean-job request, so work paying the old address
