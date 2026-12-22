@@ -23,6 +23,10 @@ a new capability bumps the **minor** version, and everything else bumps the
   the engine. A wake-up for a tip the current job already has goes out as a
   routine job (`clean_jobs = false`), which also removes a second clean job
   at boot.
+- A `getblocktemplate` call that failed right after a new block left miners
+  on the old tip until the next 30 s refresh. The pool now tries again after
+  1 s, then 2 s, 4 s and so on, up to every 30 s. In earlier releases the
+  second report of the same block usually hid this.
 
 ### Changed
 - ZMQ notifications now use the pure-Rust `zeromq` crate instead of libzmq

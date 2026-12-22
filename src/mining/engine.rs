@@ -83,6 +83,20 @@ pub struct JobBroadcast {
 /// exhausts in <1ms, so miners need periodic work updates to stay active.
 const NTIME_REFRESH_SECS: u64 = 30;
 
+/// First and longest wait before fetching again after a refresh that built no
+/// job (`getblocktemplate` failed, or its template was unusable); the wait
+/// doubles in between. A new tip is signalled once, so without this one failed
+/// call would leave miners on the old tip until the next ntime tick.
+const FAILED_RETRY_MIN: Duration = Duration::from_secs(1);
+const FAILED_RETRY_MAX: Duration = Duration::from_secs(NTIME_REFRESH_SECS);
+
+/// The wait after `failures` failed refreshes in a row (0 = the first one).
+fn failed_retry_delay(failures: u32) -> Duration {
+    FAILED_RETRY_MIN
+        .saturating_mul(2u32.saturating_pow(failures))
+        .min(FAILED_RETRY_MAX)
+}
+
 /// In-line submitblock attempts before handing off to the background retrier.
 /// Kept small so the miner still gets a timely share response.
 const SUBMIT_INLINE_ATTEMPTS: u32 = 3;
@@ -161,6 +175,8 @@ enum Refresh {
     Done,
     /// The template was held back (enforce mode): fetch again after this.
     RefetchIn(Duration),
+    /// No job was built: fetch again after `failed_retry_delay`.
+    Failed,
 }
 
 /// Snapshot of the engine's template health for the dashboard.
@@ -357,14 +373,25 @@ impl TemplateEngine {
     /// Main loop: refresh the template whenever a new block arrives,
     /// and periodically push a ntime-updated job to keep ASIC hardware active.
     pub async fn run(self: Arc<Self>, mut new_block: NewBlockReceiver) {
-        // When to fetch again after a held template (enforce mode only).
-        let refetch_at = |r: Refresh| match r {
-            Refresh::Done => None,
-            Refresh::RefetchIn(d) => Some(tokio::time::Instant::now() + d),
+        // When to fetch again, after a held template (enforce mode only) or a
+        // refresh that failed. `failures` counts failed refreshes in a row.
+        let refetch_at = |r: Refresh, failures: &mut u32| {
+            let wait = match r {
+                Refresh::Done => None,
+                Refresh::RefetchIn(d) => Some(d),
+                Refresh::Failed => {
+                    let d = failed_retry_delay(*failures);
+                    *failures = failures.saturating_add(1);
+                    return Some(tokio::time::Instant::now() + d);
+                }
+            };
+            *failures = 0;
+            wait.map(|d| tokio::time::Instant::now() + d)
         };
+        let mut failures = 0;
 
         // Do an immediate fetch on startup
-        let mut refetch = refetch_at(self.refresh(true).await);
+        let mut refetch = refetch_at(self.refresh(true).await, &mut failures);
 
         let mut ntime_tick = tokio::time::interval(Duration::from_secs(NTIME_REFRESH_SECS));
         ntime_tick.tick().await; // discard the immediate first tick
@@ -384,7 +411,8 @@ impl TemplateEngine {
                     // not retire work on it: a clean job marks the earlier
                     // jobs superseded, and the validator rejects their
                     // shares as stale before the block check.
-                    refetch = refetch_at(self.refresh(false).await);
+                    failures = 0; // a new tip is worth a quick retry
+                    refetch = refetch_at(self.refresh(false).await, &mut failures);
                     // Reset the ntime timer so we don't send a redundant notify
                     // right after the block notify
                     ntime_tick.reset();
@@ -392,12 +420,13 @@ impl TemplateEngine {
                 _ = ntime_tick.tick() => {
                     // Periodic ntime refresh: new job_id + current wall-clock time,
                     // but miners may keep working on current nonce ranges (clean=false)
-                    refetch = refetch_at(self.refresh(false).await);
+                    refetch = refetch_at(self.refresh(false).await, &mut failures);
                 }
                 _ = async { tokio::time::sleep_until(refetch.unwrap()).await }, if refetch.is_some() => {
                     // A held template: the deltas set since have had the
-                    // cache window to reach the node's template.
-                    refetch = refetch_at(self.refresh(false).await);
+                    // cache window to reach the node's template. Or a failed
+                    // refresh: try again.
+                    refetch = refetch_at(self.refresh(false).await, &mut failures);
                 }
             }
         }
@@ -565,6 +594,7 @@ impl TemplateEngine {
                     Err(e) => {
                         error!("Failed to build job: {e}");
                         self.note_template_failure(format!("failed to build job: {e}"));
+                        return Refresh::Failed;
                     }
                 }
                 outcome
@@ -572,7 +602,7 @@ impl TemplateEngine {
             Err(e) => {
                 error!("getblocktemplate failed: {e}");
                 self.note_template_failure(format!("getblocktemplate failed: {e}"));
-                Refresh::Done
+                Refresh::Failed
             }
         }
     }
@@ -818,9 +848,10 @@ fn archive_found_block(dir: &str, height: u64, hash_hex: &str, block_hex: &str) 
 #[cfg(test)]
 mod tests {
     use super::{
-        archive_found_block, archive_path, file_archived_block, list_archived_blocks,
-        parse_archive_name, tip_moved,
+        archive_found_block, archive_path, failed_retry_delay, file_archived_block,
+        list_archived_blocks, parse_archive_name, tip_moved, TemplateEngine,
     };
+    use std::time::Duration;
 
     const H: &str = "00000000000000000001b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f607";
 
@@ -911,5 +942,107 @@ mod tests {
     #[test]
     fn first_job_after_boot_is_clean() {
         assert!(tip_moved(None, A));
+    }
+
+    #[test]
+    fn failed_refreshes_back_off_to_the_ntime_cadence() {
+        let secs: Vec<u64> = (0..7).map(|n| failed_retry_delay(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(failed_retry_delay(u32::MAX).as_secs(), 30);
+    }
+
+    /// A node that answers `getblocktemplate` from `replies` in order: the
+    /// previous-block hash of a template, or None for the HTTP 503 bitcoind
+    /// sends when its RPC work queue is full. The last reply repeats.
+    fn fake_node(replies: Vec<Option<&'static str>>) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut call = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut len = 0;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    if len == 0 {
+                        break; // the client closed the connection
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).unwrap();
+                    let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(req["method"], "getblocktemplate");
+                    let (status, body) = match replies[call.min(replies.len() - 1)] {
+                        None => (
+                            "503 Service Unavailable",
+                            "Work queue depth exceeded".to_string(),
+                        ),
+                        Some(prev) => (
+                            "200 OK",
+                            serde_json::json!({
+                                "id": req["id"], "error": null, "result": {
+                                    "version": 0x2000_0000, "previousblockhash": prev,
+                                    "bits": "207fffff", "curtime": 1_797_900_000,
+                                    "mintime": 1_797_800_000, "height": 200 + call,
+                                    "coinbasevalue": 5_000_000_000u64,
+                                    "transactions": [], "rules": ["segwit"],
+                                }
+                            })
+                            .to_string(),
+                        ),
+                    };
+                    call += 1;
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        url
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_fetch_at_a_new_tip_is_retried_before_the_ntime_tick() {
+        let mut cfg: crate::config::Config =
+            toml::from_str(include_str!("../../config.toml.example")).unwrap();
+        cfg.pool.coinbase_address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".into();
+        cfg.bitcoin_rpc.url = fake_node(vec![Some(A), None, Some(B)]);
+        cfg.bitcoin_rpc.cookie_path = Some("/nonexistent/.cookie".into());
+        cfg.bitcoin_rpc.user = Some("u".into());
+        cfg.bitcoin_rpc.password = Some("p".into());
+        let engine = TemplateEngine::new(
+            std::sync::Arc::new(crate::bitcoin::rpc::RpcClient::new(&cfg.bitcoin_rpc).unwrap()),
+            cfg.pool.clone(),
+            crate::settings::RuntimeSettings::new(&cfg.pool, "regtest").unwrap(),
+            crate::stats::PoolStats::new_with_store(None),
+            None,
+            None,
+        );
+        let mut jobs = engine.subscribe();
+        let (tip, new_block) = tokio::sync::watch::channel(String::new());
+        tokio::spawn(engine.run(new_block));
+
+        let soon = Duration::from_secs(10);
+        let first = tokio::time::timeout(soon, jobs.recv()).await.unwrap();
+        let first = first.unwrap();
+        // One signal for the new tip, as both detectors now share it, and the
+        // fetch it causes fails.
+        tip.send(B.to_string()).unwrap();
+        let next = tokio::time::timeout(soon, jobs.recv())
+            .await
+            .expect("miners were left on the old tip until the ntime tick")
+            .unwrap();
+        assert_ne!(first.job.prev_hash, next.job.prev_hash);
+        assert!(next.clean, "the retried job must retire the old tip's work");
     }
 }
