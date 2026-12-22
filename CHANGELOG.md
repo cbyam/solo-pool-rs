@@ -46,8 +46,9 @@ a new capability bumps the **minor** version, and everything else bumps the
 - Dependency update: `serde`, `serde_core` and `serde_derive` 1.0.229 to
   1.0.230. Upstream yanked 1.0.229 because `serde_core` declared support for
   Rust 1.56 while depending on a `serde_derive` that needs Rust 1.71. The
-  pool builds on Rust 1.90 and was never affected, but a yanked crate in
-  `Cargo.lock` fails the scheduled supply-chain check. Lockfile-only (#206).
+  pool needs a newer Rust than that and was never affected, but a yanked
+  crate in `Cargo.lock` fails the scheduled supply-chain check.
+  Lockfile-only (#206).
 
 ### Security
 - serde_json 1.0.154 to 1.0.157 for RUSTSEC-2026-0650 (a crafted JSON line

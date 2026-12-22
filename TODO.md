@@ -13,9 +13,6 @@ Last checked against the code on 2026-12-21.
   since v1.1.1: one clean job per new tip (#212), the retry of a failed
   template fetch and the ZMQ reconnect (#215), the pure-Rust `zeromq` crate
   (#213), the `serde_json` advisories (#204) and the MSRV of 1.98.1 (#214).
-- [ ] Correct the `serde` entry under `[Unreleased]` in the changelog: it says
-  the pool builds on Rust 1.90, and the same section raises the minimum to
-  1.98.1.
 
 ## Next minor release: notifications
 
@@ -207,8 +204,6 @@ promise, so the shape gets its own review before it ships.
 - [ ] Lift the Dependabot holds when upstream allows: `secp256k1` and `rand`
   with SRI, `parking_lot` with tokio (`.github/dependabot.yml`, whose comment
   still names SRI v1.12.0).
-- [ ] Update the status text in `docs/design/template-policy.md`, which still
-  calls observe and enforce modes unreleased.
 
 ### Dashboard
 

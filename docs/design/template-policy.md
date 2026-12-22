@@ -1,10 +1,11 @@
 # Template policy
 
-**Status: observe and enforce modes built.** Phase 0 (the classifier crate
+**Status: observe and enforce modes shipped in 1.1.0, as experimental
+features.** Phase 0 (the classifier crate
 and the mainnet audit) merged in #147 and phase 1 (observe mode) in #190,
 both on 2026-11-25. Phase 2 (enforce mode, the first release without the
-template rewrite; see Decided) followed with its regtest E2E test. Both
-modes are unreleased on `main` and ship as experimental features in 1.1.
+template rewrite; see Decided) followed in #199 with its regtest E2E test.
+1.1.1 fixed templates held until the next block (#201).
 
 ## Goal
 
@@ -667,7 +668,7 @@ when it is created (`scriptpubkey-size`, 132 outputs in the window), so the
 gap is one transaction in 8.5 million.
 
 **Phase 1, the first release after 1.0: observe mode** (built in #190,
-unreleased). The classifier is
+shipped in 1.1.0). The classifier is
 already in its own crate (see Library crate below), so the pool uses it as a
 dependency from the start. The pool classifies and records;
 templates are unchanged. Run it behind the deployed Knots node
