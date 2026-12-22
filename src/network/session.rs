@@ -330,6 +330,7 @@ pub async fn run(
     let uptime = session.connect_time.elapsed();
     if let Some(worker) = &session.worker {
         session.stats.mark_worker_offline(worker);
+        session.stats.worker_left_address(worker, session.peer.ip());
         session
             .stats
             .stash_share_history(worker, session.vardiff.take_share_history());
@@ -636,6 +637,7 @@ async fn handle_authorize(
         }
         if let Some(prev) = session.worker.take() {
             session.stats.mark_worker_offline(&prev);
+            session.stats.worker_left_address(&prev, session.peer.ip());
             session
                 .stats
                 .stash_share_history(&prev, session.vardiff.take_share_history());
@@ -643,6 +645,9 @@ async fn handle_authorize(
         session
             .stats
             .mark_worker_online(&params.worker, session.difficulty);
+        session
+            .stats
+            .worker_at_address(&params.worker, session.peer.ip());
         session.stats.set_worker_protocol(&params.worker, "sv1");
         if let Some(history) = session.stats.take_share_history(&params.worker) {
             session.vardiff.restore_share_history(history);

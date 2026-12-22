@@ -86,6 +86,21 @@ After a write failure the pool writes the missing records again every 10
 seconds, and the warning clears once they are all on disk. A failure at
 startup stays until you fix the cause and restart the pool.
 
+## A miner's panel shows no stats
+
+Clicking a name in the Workers table asks that miner for its own readings.
+The pool contacts the address the miner is connected from, on port 80.
+
+- **The miner did not answer.** With Docker's default network, or a router
+  between miner and pool, that address belongs to something else on the way.
+  The device's own web page still has the same readings.
+- **No stats the pool can read.** AxeOS and firmware derived from it (Bitaxe,
+  NerdAxe, NerdQAxe) are supported. Avalon miners are not yet.
+- **Not on a private network address.** The pool never contacts an address on
+  the public internet.
+
+Mining is not affected in any of these cases.
+
 ## Check payout address
 
 A payout address saved from the dashboard is kept in the stats database. At
