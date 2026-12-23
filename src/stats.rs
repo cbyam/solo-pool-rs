@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -817,6 +818,9 @@ pub struct PoolStats {
     /// pushes here; `flush_share_log` drains it off the hot path.
     pending_shares: Mutex<Vec<LoggedShare>>,
     worker_protocol: DashMap<String, String>,
+    /// Addresses each worker is connected from, with the number of sessions on
+    /// each. Only live connections: another device may hold an old address.
+    worker_addresses: DashMap<String, BTreeMap<IpAddr, usize>>,
     worker_last_submit_ts: DashMap<String, u64>,
     worker_best_shares: DashMap<String, u64>,
     worker_states: DashMap<String, WorkerState>,
@@ -930,6 +934,7 @@ impl PoolStats {
             worker_share_history: DashMap::new(),
             pending_shares: Mutex::new(Vec::new()),
             worker_protocol: DashMap::new(),
+            worker_addresses: DashMap::new(),
             worker_last_submit_ts: DashMap::new(),
             worker_best_shares,
             worker_states: DashMap::new(),
@@ -1436,6 +1441,39 @@ impl PoolStats {
                 state.online = false;
             }
         }
+    }
+
+    /// A session for `worker` opened from `address`.
+    pub fn worker_at_address(&self, worker: &str, address: IpAddr) {
+        *self
+            .worker_addresses
+            .entry(worker.to_string())
+            .or_default()
+            .entry(address.to_canonical())
+            .or_insert(0) += 1;
+    }
+
+    /// A session for `worker` from `address` closed.
+    pub fn worker_left_address(&self, worker: &str, address: IpAddr) {
+        let address = address.to_canonical();
+        if let Some(mut addresses) = self.worker_addresses.get_mut(worker) {
+            if let Some(sessions) = addresses.get_mut(&address) {
+                *sessions -= 1;
+                if *sessions == 0 {
+                    addresses.remove(&address);
+                }
+            }
+        }
+        self.worker_addresses
+            .remove_if(worker, |_, addresses| addresses.is_empty());
+    }
+
+    /// The addresses `worker` is connected from right now.
+    pub fn worker_addresses(&self, worker: &str) -> Vec<IpAddr> {
+        self.worker_addresses
+            .get(worker)
+            .map(|a| a.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Park a closing session's share record for `worker`'s next session.
@@ -2523,6 +2561,25 @@ mod tests {
         assert!(gone.load_setting("coinbase_address").is_err());
         let none = PoolStats::new_with_store(None);
         assert_eq!(none.load_setting("coinbase_address"), Ok(None));
+    }
+
+    #[test]
+    fn a_worker_address_lasts_as_long_as_its_sessions() {
+        let stats = PoolStats::new_with_store(None);
+        let a: IpAddr = "192.168.1.5".parse().unwrap();
+        let b: IpAddr = "192.168.1.6".parse().unwrap();
+        // An Avalon opens several sessions; a dual-stack socket reports mapped
+        // addresses.
+        stats.worker_at_address("w", a);
+        stats.worker_at_address("w", "::ffff:192.168.1.5".parse().unwrap());
+        stats.worker_at_address("w", b);
+        assert_eq!(stats.worker_addresses("w"), [a, b]);
+        stats.worker_left_address("w", a);
+        assert_eq!(stats.worker_addresses("w"), [a, b]);
+        stats.worker_left_address("w", a);
+        stats.worker_left_address("w", b);
+        assert!(stats.worker_addresses("w").is_empty());
+        assert!(stats.worker_addresses.is_empty(), "nothing left behind");
     }
 
     #[test]

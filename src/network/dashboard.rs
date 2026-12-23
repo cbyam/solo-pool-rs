@@ -7,7 +7,12 @@
 ///   GET /favicon.ico → embedded site icon
 ///   GET /stats       → JSON snapshot of PoolStats
 ///   GET /metrics  → Prometheus text (via PrometheusHandle::render)
-use crate::{mining::engine::TemplateEngine, settings::RuntimeSettings, stats::PoolStats};
+use crate::{
+    mining::engine::TemplateEngine,
+    network::device::{DeviceClient, DeviceView},
+    settings::RuntimeSettings,
+    stats::PoolStats,
+};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -54,6 +59,7 @@ pub struct DashState {
     /// Operator-listed hostnames accepted by `check_mutation_origin` beyond
     /// the built-in local set. Lowercased, port stripped.
     pub allowed_hosts: Vec<String>,
+    pub devices: Arc<DeviceClient>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -107,6 +113,7 @@ pub async fn start(
             .iter()
             .filter_map(|h| authority_host(h))
             .collect(),
+        devices: Arc::default(),
     };
     let app = Router::new()
         .route("/", get(dashboard_html))
@@ -122,6 +129,7 @@ pub async fn start(
             axum::routing::post(reset_best_hashrate_post),
         )
         .route("/api/info", get(info_get))
+        .route("/api/worker-device", get(worker_device_get))
         .route("/metrics", get(metrics_text))
         .with_state(state);
 
@@ -246,6 +254,29 @@ async fn info_get(State(state): State<DashState>) -> Json<InfoView> {
         sv2_authority_pubkey: state.sv2_authority_pubkey.clone(),
         network: state.settings.network().to_string(),
         coinbase_address: state.settings.coinbase_address(),
+    })
+}
+
+#[derive(Deserialize)]
+struct WorkerDeviceParams {
+    worker: String,
+}
+
+#[derive(Serialize)]
+struct WorkerDeviceView {
+    /// One entry per address the worker is connected from; empty when it is
+    /// offline.
+    devices: Vec<DeviceView>,
+}
+
+/// What a worker's own device reports, asked for when its row is opened.
+async fn worker_device_get(
+    State(state): State<DashState>,
+    Query(params): Query<WorkerDeviceParams>,
+) -> Json<WorkerDeviceView> {
+    let addresses = state.stats.worker_addresses(&params.worker);
+    Json(WorkerDeviceView {
+        devices: state.devices.query(addresses).await,
     })
 }
 
@@ -811,7 +842,7 @@ section { margin-bottom: 2.4rem; scroll-margin-top: 1.2rem; }
 .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 1.15rem 1.3rem; }
 /* A too-wide table scrolls inside its panel instead of stretching the page
    (which pushed every other card off-balance on narrow screens). */
-#workers .panel { overflow-x: auto; }
+#workers .panel { overflow-x: auto; container-type: inline-size; }
 .panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.7rem; }
 .panel-controls { display: flex; align-items: center; gap: 0.7rem; }
 #chart-toggle {
@@ -843,6 +874,35 @@ tr:last-child td { border-bottom: none; }
 .led-off { background: var(--muted); opacity: 0.45; }
 .led-sm { width: 7px; height: 7px; margin-right: 0.3rem; }
 .col-led { text-align: center; }
+/* A worker's name opens a panel with what the device itself reports. */
+.worker-btn {
+  font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer;
+}
+.worker-btn::before {
+  content: '\25B8'; display: inline-block; width: 1em; color: var(--muted);
+  transition: transform 0.2s;
+}
+.worker-btn[aria-expanded="true"]::before { transform: rotate(90deg) translateX(-1px); }
+.worker-btn:hover, .worker-btn:hover::before { color: var(--accent); }
+tr.device-row > td { padding: 0; white-space: normal; }
+.device-slide { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.22s ease-out; }
+.device-slide.open { grid-template-rows: 1fr; }
+/* As wide as what is visible, not as the table, and in view when it scrolls. */
+.device-clip { overflow: hidden; min-height: 0; justify-self: start; position: sticky; left: 0; width: 100cqw; max-width: 100%; }
+.device {
+  margin: 0.55rem; padding: 0.75rem 0.9rem; background: var(--surface2);
+  border: 1px solid var(--border); border-radius: 6px;
+}
+.device-head { display: flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; color: var(--muted); font-size: 0.76rem; }
+.device-head strong { color: var(--text); font-weight: 600; }
+.device-head a { color: var(--accent); margin-left: auto; }
+.device-vals { display: flex; flex-wrap: wrap; gap: 0.6rem 1.6rem; margin: 0.6rem 0 0; }
+.device-vals dt { font-size: 0.62rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); }
+.device-vals dd { margin: 0.1rem 0 0; }
+.device-msg { margin: 0; color: var(--muted); font-size: 0.8rem; }
+@media (prefers-reduced-motion: reduce) {
+  .device-slide, .worker-btn::before { transition: none; }
+}
 /* Reject-health tag beside a worker's reject count: amber/red while the worker
    is misbehaving, muted once it has recovered. */
 .rj-tag {
@@ -2112,7 +2172,7 @@ async function refresh() {
 
           const tr = document.createElement('tr');
           [
-            cell(workerName),
+            workerCell(w.worker, workerName),
             ledCell,
             cell(mode),
             cell(fmtDiff(w.current_vardiff)),
@@ -2126,9 +2186,24 @@ async function refresh() {
             cell(uptime),
           ].forEach(td => tr.appendChild(td));
           rows.push(tr);
+          const panel = devicePanels.get(w.worker);
+          if (panel) {
+            panel.worker = w;
+            rows.push(panel.row);
+          }
         });
     }
+    // A worker that left the list takes its panel with it.
+    const listed = new Set(workers.map(w => w.worker));
+    [...devicePanels.keys()].filter(k => !listed.has(k)).forEach(k => devicePanels.delete(k));
+    // The rows are new elements, so a name that had keyboard focus needs it back.
+    const focused = document.activeElement && document.activeElement.dataset.worker;
     tbody.replaceChildren(...rows);
+    if (focused !== undefined) {
+      const btn = [...tbody.querySelectorAll('.worker-btn')].find(b => b.dataset.worker === focused);
+      if (btn) btn.focus({ preventScroll: true });
+    }
+    devicePanels.forEach(loadDevice);
 
     document.getElementById('last-updated').textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
     lastStatsOk = Date.now();
@@ -2136,6 +2211,145 @@ async function refresh() {
     console.error('Dashboard refresh error:', e);
   }
   updateConnLed();
+}
+
+// ── Miner-reported stats ─────────────────────────────────────────────────────
+// Open panels by full worker name. The row element is kept across refreshes, so
+// a panel stays open and does not slide in again. A device is asked only while
+// its panel is open.
+const devicePanels = new Map();
+
+function make(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function workerCell(worker, label) {
+  const td = cell('');
+  const btn = make('button', 'worker-btn', label);
+  btn.type = 'button';
+  btn.dataset.worker = worker;
+  btn.title = 'Show what this miner reports about itself';
+  btn.setAttribute('aria-expanded', String(devicePanels.has(worker)));
+  btn.addEventListener('click', () => toggleDevice(worker, btn));
+  td.appendChild(btn);
+  return td;
+}
+
+function toggleDevice(worker, btn) {
+  const open = devicePanels.get(worker);
+  btn.setAttribute('aria-expanded', String(!open));
+  if (open) {
+    devicePanels.delete(worker);
+    open.slide.classList.remove('open');
+    // Removed after the slide; a refresh in between drops it sooner.
+    setTimeout(() => open.row.remove(), 250);
+    return;
+  }
+  const row = make('tr', 'device-row');
+  const td = make('td');
+  td.colSpan = 12;
+  const slide = make('div', 'device-slide');
+  const body = make('div', 'device-clip');
+  slide.appendChild(body);
+  td.appendChild(slide);
+  row.appendChild(td);
+  const panel = { row, slide, body, worker: { worker }, loading: false };
+  showDeviceMessage(panel, 'Asking the miner…');
+  devicePanels.set(worker, panel);
+  const workerRow = btn.closest('tr');
+  // A panel still sliding shut is replaced, not doubled.
+  if (workerRow.nextSibling && workerRow.nextSibling.classList.contains('device-row')) workerRow.nextSibling.remove();
+  workerRow.after(row);
+  row.offsetHeight; // lay it out closed first, so opening it slides
+  slide.classList.add('open');
+  loadDevice(panel);
+}
+
+async function loadDevice(panel) {
+  if (panel.loading) return;
+  panel.loading = true;
+  try {
+    const resp = await fetch('/api/worker-device?worker=' + encodeURIComponent(panel.worker.worker));
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    showDevices(panel, (await resp.json()).devices);
+  } catch (e) {
+    showDeviceMessage(panel, 'The pool did not answer.');
+  } finally {
+    panel.loading = false;
+  }
+}
+
+const DEVICE_ERRORS = {
+  not_local: 'This miner is not on a private network address, so the pool does not contact it.',
+  no_answer: 'The miner did not answer. Behind Docker or another router the pool cannot see its real address.',
+  unsupported: 'This miner does not offer stats the pool can read. AxeOS-based and Avalon miners are supported.',
+};
+
+function showDeviceMessage(panel, text) {
+  const box = make('div', 'device');
+  box.appendChild(make('p', 'device-msg', text));
+  panel.body.replaceChildren(box);
+}
+
+function showDevices(panel, devices) {
+  if (!devices.length) {
+    showDeviceMessage(panel, 'This miner is offline.');
+    return;
+  }
+  panel.body.replaceChildren(...devices.map(d => {
+    const box = make('div', 'device');
+    if (!d.stats) {
+      box.appendChild(make('p', 'device-msg', (devices.length > 1 ? d.address + ': ' : '') + (DEVICE_ERRORS[d.error] || 'No stats.')));
+      return box;
+    }
+    const s = d.stats;
+    const head = make('div', 'device-head');
+    head.appendChild(make('strong', null, s.model || 'Miner'));
+    if (s.firmware) head.appendChild(make('span', null, s.firmware));
+    const link = make('a', null, 'Open miner page \u2197');
+    link.href = 'http://' + (d.address.includes(':') ? '[' + d.address + ']' : d.address) + '/';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    head.appendChild(link);
+    box.appendChild(head);
+
+    const vals = make('dl', 'device-vals');
+    const add = (label, value, title) => {
+      const item = make('div');
+      if (title) item.title = title;
+      item.appendChild(make('dt', null, label));
+      item.appendChild(make('dd', null, value));
+      vals.appendChild(item);
+    };
+    const averaged = s.hashrate_avg_hps !== null;
+    const reported = averaged ? s.hashrate_avg_hps : s.hashrate_hps;
+    const span = !averaged ? 'now' : s.hashrate_avg_secs >= 3600 ? Math.round(s.hashrate_avg_secs / 3600) + 'h' : Math.round(s.hashrate_avg_secs / 60) + 'm';
+    add('Miner says (' + span + ')', fmtHr(reported, false), 'Hashrate the miner measures itself');
+    // The pool's figure covers every device under the name, so with several
+    // there is nothing to set beside one of them.
+    if (devices.length === 1) add('From shares (3h)', fmtHr(panel.worker.hashrate_3h_hps || 0, false), 'Hashrate the pool works out from accepted shares. Luck moves it a few percent either way; it fills up over the first three hours.');
+    if (s.temp_c !== null) {
+      const max = s.temp_max_c !== null ? ' · max ' + Math.round(s.temp_max_c) + ' °C' : '';
+      add('Chip temp', Math.round(s.temp_c) + ' °C' + max, max ? 'Average over the chips, and the hottest one' : '');
+    }
+    if (s.vr_temp_c !== null) add('Regulator', Math.round(s.vr_temp_c) + ' °C', 'Voltage regulator temperature');
+    if (s.fan_pct !== null || s.fan_rpm !== null) {
+      add('Fan', [s.fan_pct !== null ? Math.round(s.fan_pct) + '%' : null, s.fan_rpm !== null ? Math.round(s.fan_rpm).toLocaleString() + ' rpm' : null].filter(Boolean).join(' · '));
+    }
+    if (s.power_w !== null) {
+      add('Power', s.power_w.toFixed(1) + ' W');
+      if (reported > 0) add('Efficiency', (s.power_w / (reported / 1e12)).toFixed(1) + ' J/TH', 'Power now over the hashrate the miner reports');
+    }
+    if (s.frequency_mhz !== null) add('Frequency', Math.round(s.frequency_mhz) + ' MHz');
+    if (s.core_voltage_mv !== null) add('Core voltage', Math.round(s.core_voltage_mv) + ' mV');
+    if (s.wifi_rssi_dbm !== null) add('Wi-Fi', Math.round(s.wifi_rssi_dbm) + ' dBm');
+    if (s.uptime_secs !== null) add('Miner uptime', fmtUptime(s.uptime_secs));
+    box.appendChild(vals);
+    return box;
+  }));
 }
 
 const REJECT_LABELS = {
