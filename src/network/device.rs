@@ -2,13 +2,14 @@
 ///
 /// What a connected miner says about itself: temperature, power, fan and its
 /// own hashrate, read from its API when someone opens its panel on the
-/// dashboard. Two kinds are known: AxeOS over HTTP, and the cgminer API of
-/// Avalon miners. Nothing is polled in the background and nothing is stored.
+/// dashboard, and once a minute for the Efficiency card while a dashboard is
+/// open. Two kinds are known: AxeOS over HTTP, and the cgminer API of Avalon
+/// miners. Nothing is asked with no dashboard open, and nothing is stored.
 ///
-/// The pool is asked for a worker by name, never for an address. It contacts
-/// only the address that worker is connected from, and only if that address is
-/// a private one, so a miner on the internet cannot aim the pool at a host of
-/// its choosing.
+/// The pool is asked for a worker by name, or for all of them, never for an
+/// address. It contacts only addresses that workers are connected from, and
+/// only private ones, so a miner on the internet cannot aim the pool at a host
+/// of its choosing.
 ///
 /// Read-only, and separate from the mining path: it runs inside the dashboard
 /// request that caused it.
@@ -43,6 +44,14 @@ const REUSE_FOR: Duration = Duration::from_secs(5);
 /// Devices asked per request, for a worker name shared by many.
 pub const MAX_DEVICES_PER_WORKER: usize = 8;
 const MAX_TEXT_CHARS: usize = 48;
+/// Devices asked for the pool-wide figure.
+const MAX_DEVICES_PER_POOL: usize = 64;
+/// How long the pool-wide figure is reused, however many dashboards are open.
+/// A little under the dashboard's 60 s refresh.
+const EFFICIENCY_REUSE: Duration = Duration::from_secs(50);
+/// The same when no miner gave a usable reading, as with Docker's default
+/// network: asking again every minute would only repeat the failures.
+const EFFICIENCY_RETRY: Duration = Duration::from_secs(300);
 
 /// The fields passed on from a miner's reply. A fixed list on purpose: the
 /// reply also holds the Wi-Fi name, the MAC address and the pool user. A field
@@ -93,15 +102,74 @@ type Answer = Result<DeviceStats, DeviceError>;
 /// share one answer.
 type Slot = Arc<Mutex<Option<(Instant, Answer)>>>;
 
+/// Power over hashrate for the whole pool, from what the miners report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct PoolEfficiency {
+    /// Null when no miner gave a usable reading.
+    pub j_per_th: Option<f64>,
+    pub power_w: f64,
+    /// Hashrate of the miners that report their power.
+    pub measured_hps: f64,
+    /// Hashrate of the miners whose power is estimated from their rating.
+    pub estimated_hps: f64,
+    /// Connected devices left out: no answer, or neither power nor a rating.
+    pub not_counted: usize,
+}
+
+struct EfficiencyRound {
+    at: Instant,
+    connected: Vec<IpAddr>,
+    result: PoolEfficiency,
+}
+
 #[derive(Default)]
 pub struct DeviceClient {
     recent: DashMap<IpAddr, Slot>,
+    /// Locked while the miners are asked, so dashboards share one round.
+    efficiency: Mutex<Option<EfficiencyRound>>,
 }
 
 impl DeviceClient {
     /// Ask every device in `addrs`, at the same time.
     pub async fn query(self: &Arc<Self>, mut addrs: Vec<IpAddr>) -> Vec<DeviceView> {
         addrs.truncate(MAX_DEVICES_PER_WORKER);
+        self.ask(addrs).await
+    }
+
+    /// Efficiency over every device in `addrs`.
+    pub async fn efficiency(self: &Arc<Self>, mut addrs: Vec<IpAddr>) -> PoolEfficiency {
+        // Nobody connected, for example right after a restart: not worth
+        // remembering.
+        if addrs.is_empty() {
+            return PoolEfficiency::default();
+        }
+        let mut last = self.efficiency.lock().await;
+        if let Some(round) = &*last {
+            // A failure is kept longer, unless other miners are connected now:
+            // after a restart they come back one by one.
+            let reuse = match round.result.j_per_th {
+                Some(_) => EFFICIENCY_REUSE,
+                None if round.connected == addrs => EFFICIENCY_RETRY,
+                None => Duration::ZERO,
+            };
+            if round.at.elapsed() < reuse {
+                return round.result;
+            }
+        }
+        let connected = addrs.clone();
+        addrs.truncate(MAX_DEVICES_PER_POOL);
+        let views = self.ask(addrs).await;
+        let mut now = pool_efficiency(views.iter().map(|v| v.stats.as_ref()));
+        now.not_counted += connected.len() - views.len();
+        *last = Some(EfficiencyRound {
+            at: Instant::now(),
+            connected,
+            result: now,
+        });
+        now
+    }
+
+    async fn ask(self: &Arc<Self>, addrs: Vec<IpAddr>) -> Vec<DeviceView> {
         // Forget devices nobody looks at. A slot in use is held elsewhere.
         self.recent.retain(|_, slot| {
             Arc::strong_count(slot) > 1
@@ -150,6 +218,46 @@ impl DeviceClient {
         *slot = Some((Instant::now(), answer.clone()));
         answer
     }
+}
+
+fn pool_efficiency<'a>(devices: impl Iterator<Item = Option<&'a DeviceStats>>) -> PoolEfficiency {
+    let mut pool = PoolEfficiency::default();
+    for device in devices {
+        let Some(stats) = device else {
+            pool.not_counted += 1;
+            continue;
+        };
+        let hps = stats.hashrate_avg_hps.unwrap_or(stats.hashrate_hps);
+        if let Some(watts) = stats.power_w {
+            pool.power_w += watts;
+            pool.measured_hps += hps;
+        } else if let Some(watts) = rated_power(stats.model.as_deref(), hps) {
+            pool.power_w += watts;
+            pool.estimated_hps += hps;
+        } else {
+            pool.not_counted += 1;
+        }
+    }
+    let hps = pool.measured_hps + pool.estimated_hps;
+    pool.j_per_th = (hps > 0.0 && pool.power_w > 0.0).then(|| pool.power_w / (hps / 1e12));
+    pool
+}
+
+/// Power for a model that does not report it: its rated J/TH at the hashrate it
+/// runs at now, up to its rated power. `None` for a model not listed.
+fn rated_power(model: Option<&str>, hps: f64) -> Option<f64> {
+    let name: String = model?
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let (j_per_th, max_watts) = match name.as_str() {
+        // The 4 TH/s Nano 3 calls itself "Avalonnano".
+        "avalonnano" | "avalonnano3" => (35.0, 140.0),
+        "avalonnano3s" => (23.3, 140.0),
+        _ => return None,
+    };
+    Some((j_per_th * hps / 1e12).min(max_watts))
 }
 
 /// Addresses of a home or office network. Loopback and link-local are left
@@ -635,5 +743,69 @@ mod tests {
         assert_eq!(views[0].stats, Some(known));
         assert_eq!(views[1].error, Some(DeviceError::NotLocal));
         assert!(!client.recent.contains_key(&views[1].address));
+    }
+
+    #[test]
+    fn pool_efficiency_weighs_miners_by_hashrate_and_says_what_is_estimated() {
+        let miner = |model: &str, ths: f64, power_w| DeviceStats {
+            model: Some(model.into()),
+            hashrate_hps: ths * 1e12,
+            power_w,
+            ..Default::default()
+        };
+        let reports = miner("NerdQAxe++", 5.0, Some(90.0));
+        // Above its rated hashrate, so the rated power is the limit.
+        let fast = miner("Avalon Nano3s", 7.0, None);
+        // Turned down: 2 TH/s at 35 J/TH.
+        let slow = miner("Avalonnano", 2.0, None);
+        let unknown = miner("Avalon X", 50.0, None);
+        let pool = pool_efficiency(
+            [
+                Some(&reports),
+                Some(&fast),
+                Some(&slow),
+                Some(&unknown),
+                None,
+            ]
+            .into_iter(),
+        );
+        assert_eq!(pool.power_w, 90.0 + 140.0 + 70.0);
+        assert_eq!((pool.measured_hps, pool.estimated_hps), (5e12, 9e12));
+        assert_eq!(pool.not_counted, 2);
+        assert!((pool.j_per_th.unwrap() - 300.0 / 14.0).abs() < 1e-9);
+
+        // A miner's own average is steadier than its reading of the moment.
+        let averaged = DeviceStats {
+            hashrate_avg_hps: Some(6e12),
+            ..reports
+        };
+        let pool = pool_efficiency([Some(&averaged)].into_iter());
+        assert_eq!(pool.j_per_th, Some(15.0));
+
+        // Nothing usable is null, never zero or infinity.
+        let idle = miner("NerdQAxe++", 0.0, Some(10.0));
+        for devices in [vec![], vec![None], vec![Some(&unknown)], vec![Some(&idle)]] {
+            assert_eq!(pool_efficiency(devices.into_iter()).j_per_th, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_round_of_questions_serves_every_dashboard() {
+        let client = Arc::new(DeviceClient::default());
+        let address: IpAddr = "10.255.255.1".parse().unwrap();
+        let known = parse_axeos(&nerdqaxe()).unwrap();
+        let slot = Arc::new(Mutex::new(Some((Instant::now(), Ok(known)))));
+        client.recent.insert(address, slot);
+        assert_eq!(client.efficiency(vec![]).await.j_per_th, None);
+        // A round with nothing readable does not hide a miner that joins.
+        let public: IpAddr = "8.8.8.8".parse().unwrap();
+        assert_eq!(client.efficiency(vec![public]).await.j_per_th, None);
+        let first = client.efficiency(vec![public, address]).await;
+        assert_eq!(first.not_counted, 1);
+        assert!(first.j_per_th.is_some());
+        // The device's own answer is gone, so only the remembered figure can
+        // give the same result.
+        client.recent.clear();
+        assert_eq!(client.efficiency(vec![address]).await, first);
     }
 }

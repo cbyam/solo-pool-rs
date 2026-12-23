@@ -74,8 +74,8 @@ metrics-util = "0.21" # MetricKindMask for the exporter idle-timeout (same minor
 
 # ── Dashboard HTTP server ──────────────────────────────────────────────────────
 axum = "0.8"
-# Asking a miner for its own stats when its dashboard panel is opened (plain
-# HTTP on the LAN). All three come with axum already; the client side adds
+# Asking miners for their own stats, for the dashboard's miner panel and
+# Efficiency card (plain HTTP on the LAN). All three come with axum already; the client side adds
 # hyper's own `want` and `try-lock`.
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

@@ -102,6 +102,23 @@ The pool contacts the address the miner is connected from, on port 80 (AxeOS) an
 
 Mining is not affected in any of these cases.
 
+## How the Efficiency card works out J/TH
+
+It adds up the power your miners report and divides it by the hashrate they
+report. AxeOS and firmware derived from it report their power. The Avalon
+Nano 3 and Nano 3S do not label theirs, so the pool uses the rated figures: 35
+and 23.3 J/TH at the hashrate they run at, up to 140 W. A `~` marks a figure
+that includes an estimate, and the card says how much of the hashrate is
+measured. For exact numbers, use a power meter at the wall.
+
+"Not counted" miners did not answer, or report no power and are not one of
+those two models. The reasons are the same as for
+[a panel with no stats](#a-miners-panel-shows-no-stats). With no miner to read,
+the card is hidden.
+
+The pool asks the miners once a minute while a dashboard is open and in view,
+and not at all otherwise.
+
 ## Check payout address
 
 A payout address saved from the dashboard is kept in the stats database. At

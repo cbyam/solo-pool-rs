@@ -20,6 +20,13 @@ a new capability bumps the **minor** version, and everything else bumps the
   and efficiency. The pool asks the miner only while its panel is open, stores
   nothing, and contacts only private network addresses. New route:
   `GET /api/worker-device?worker=<name>`.
+- Efficiency card on the Overview: J/TH and power for the whole pool, from what
+  the miners report. The Avalon Nano 3 and Nano 3S do not label their power, so
+  theirs is estimated from the rated figures, and the card says how much of the
+  hashrate that is. Miners the pool cannot read are counted on the card and left
+  out of the figure. While a dashboard is open and in view, the pool asks its
+  connected miners once a minute; with none open it asks nothing. New route:
+  `GET /api/efficiency`.
 
 ### Fixed
 - Each new block sent miners two clean jobs about 50 ms apart, because the

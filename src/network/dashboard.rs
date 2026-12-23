@@ -9,7 +9,7 @@
 ///   GET /metrics  → Prometheus text (via PrometheusHandle::render)
 use crate::{
     mining::engine::TemplateEngine,
-    network::device::{DeviceClient, DeviceView},
+    network::device::{DeviceClient, DeviceView, PoolEfficiency},
     settings::RuntimeSettings,
     stats::PoolStats,
 };
@@ -130,6 +130,7 @@ pub async fn start(
         )
         .route("/api/info", get(info_get))
         .route("/api/worker-device", get(worker_device_get))
+        .route("/api/efficiency", get(efficiency_get))
         .route("/metrics", get(metrics_text))
         .with_state(state);
 
@@ -278,6 +279,12 @@ async fn worker_device_get(
     Json(WorkerDeviceView {
         devices: state.devices.query(addresses).await,
     })
+}
+
+/// Pool-wide power over hashrate, asked for by an open dashboard.
+async fn efficiency_get(State(state): State<DashState>) -> Json<PoolEfficiency> {
+    let addresses = state.stats.connected_addresses();
+    Json(state.devices.efficiency(addresses).await)
 }
 
 async fn metrics_text(State(state): State<DashState>) -> Response {
@@ -820,8 +827,8 @@ section { margin-bottom: 2.4rem; scroll-margin-top: 1.2rem; }
 
 /* ── KPI strip ── */
 .kpis {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr));
-  gap: 1.1rem 1.5rem; margin-bottom: 1.4rem;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 1.1rem 1rem; margin-bottom: 1.4rem;
 }
 .kpi { border-left: 1px solid var(--border); padding-left: 0.9rem; min-width: 0; }
 .kpi .val { font-size: 1.06rem; font-weight: 650; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
@@ -1170,6 +1177,13 @@ tr.device-row > td { padding: 0; white-space: normal; }
       <div class="val" id="v-last-block-worker">&mdash;</div>
       <div class="sub" id="v-last-block-time">&mdash;</div>
       <div class="sub trunc" id="v-last-block-hash">&mdash;</div>
+    </div>
+    <div class="kpi" id="kpi-efficiency" hidden>
+      <div class="label">Efficiency</div>
+      <div class="val" id="v-efficiency" title="Power over hashrate, both as the miners report them. Lower is better.">&mdash;</div>
+      <div class="sub" id="v-efficiency-power">&mdash;</div>
+      <div class="sub" id="v-efficiency-source" title="Share of the hashrate whose miners report their power. For known models that do not, the pool uses the power they are rated for.">&mdash;</div>
+      <div class="sub" id="v-efficiency-missing" title="Connected miners that did not answer, or report no power and are not a model the pool knows" hidden></div>
     </div>
   </div>
 
@@ -2692,6 +2706,31 @@ document.getElementById('connect-to-settings').addEventListener('click', e => {
   e.preventDefault(); connectModal.close(); openSettings();
 });
 
+// Pool-wide J/TH. The pool asks the miners for this, so only while the page is
+// in view. The card stays hidden until at least one miner can be read.
+async function loadEfficiency() {
+  if (document.hidden) return;
+  let e;
+  try {
+    const resp = await fetch('/api/efficiency');
+    if (!resp.ok) return;
+    e = await resp.json();
+  } catch (_) {
+    return;
+  }
+  document.getElementById('kpi-efficiency').hidden = e.j_per_th === null;
+  if (e.j_per_th === null) return;
+  const measured = Math.round(100 * e.measured_hps / (e.measured_hps + e.estimated_hps));
+  const about = e.estimated_hps > 0 ? '~' : '';
+  document.getElementById('v-efficiency').textContent = about + e.j_per_th.toFixed(1) + ' J/TH';
+  document.getElementById('v-efficiency-power').textContent = 'Power: ' + about + Math.round(e.power_w).toLocaleString() + ' W';
+  document.getElementById('v-efficiency-source').textContent =
+    e.estimated_hps <= 0 ? 'Reported by the miners' : e.measured_hps <= 0 ? 'Estimated' : measured + '% measured, ' + (100 - measured) + '% estimated';
+  const missing = document.getElementById('v-efficiency-missing');
+  missing.hidden = e.not_counted === 0;
+  missing.textContent = e.not_counted + (e.not_counted === 1 ? ' miner' : ' miners') + ' not counted';
+}
+
 attachTimeframeSelector();
 if (chartCollapsed()) {
   applyChartCollapsed(true);
@@ -2702,7 +2741,10 @@ updateConnLed();
 refresh();
 loadSettings();
 fetchBtcPrice();
+loadEfficiency();
 setInterval(refresh, 10000);
+setInterval(loadEfficiency, 60000);
+document.addEventListener('visibilitychange', loadEfficiency);
 // Re-evaluate the connectivity LED between refreshes so it goes stale on its
 // own even if refresh() stops landing (server down, tab throttled, etc.).
 setInterval(updateConnLed, 5000);
