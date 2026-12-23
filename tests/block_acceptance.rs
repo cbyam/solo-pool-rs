@@ -31,12 +31,13 @@
 //! Binaries are found via `$BITCOIND` / `$BITCOIN_CLI`, else `bitcoind` /
 //! `bitcoin-cli` on `PATH`.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -243,13 +244,25 @@ fn wait_for_hex_file(dir: &Path, timeout: Duration) -> Option<PathBuf> {
     }
 }
 
+/// A free port no other test in this process was given. The probe socket is
+/// closed again before the port is used, so the kernel can hand the same port
+/// to a test running in parallel. Two pools on one port is the bad case: the
+/// second exits, and its test mines against the other test's pool until that
+/// one is stopped.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static HANDED_OUT: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if HANDED_OUT.lock().unwrap().insert(port) {
+            return port;
+        }
+    }
 }
+
 fn wait_for_port(port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
