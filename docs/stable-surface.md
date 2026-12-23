@@ -287,8 +287,8 @@ the 60 most recent whole minutes. Each `found_blocks[]`
 entry: `height`, `hash`, `worker`, `ts`, `round_work`, `network_difficulty`.
 Timestamps are unix seconds; hashrates are H/s as floats.
 
-`GET /api/worker-device` is new and not covered yet: its fields depend on what
-miner firmware reports.
+`GET /api/worker-device` and `GET /api/efficiency` are new and not covered yet:
+their fields depend on what miner firmware reports.
 
 **Mutating routes** (`POST /api/settings`, `POST /api/reset-best-hashrate`)
 require `allow_runtime_settings`, a `Host` header, and either a local host

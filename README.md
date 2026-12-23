@@ -364,6 +364,7 @@ the Prometheus endpoint from one HTTP server. An empty value turns both off.
 | `GET /chart` | Hashrate chart as an ECharts option spec (`?window=36h\|1w\|1m\|6m`) |
 | `GET /api/info` | Pool version, stratum port, SV2 status and authority pubkey, network, payout address |
 | `GET /api/worker-device` | What a connected miner reports about itself (`?worker=<name>`, AxeOS-based and Avalon miners) |
+| `GET /api/efficiency` | Pool-wide J/TH and power from what the miners report, with the estimated share |
 | `GET/POST /api/settings` | Read or change the payout address at runtime (POST is on by default and subject to the host checks below; `[metrics] allow_runtime_settings = false` turns it off) |
 | `POST /api/reset-best-hashrate` | Clear the all-time best-hashrate watermark (same guards as the settings POST) |
 | `GET /metrics` | Prometheus text exposition |

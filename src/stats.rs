@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -1476,6 +1476,16 @@ impl PoolStats {
             .unwrap_or_default()
     }
 
+    /// Every address a worker is connected from right now, each once.
+    pub fn connected_addresses(&self) -> Vec<IpAddr> {
+        let all: BTreeSet<IpAddr> = self
+            .worker_addresses
+            .iter()
+            .flat_map(|a| a.keys().copied().collect::<Vec<_>>())
+            .collect();
+        all.into_iter().collect()
+    }
+
     /// Park a closing session's share record for `worker`'s next session.
     pub fn stash_share_history(&self, worker: &str, history: ShareHistory) {
         self.worker_share_history
@@ -2574,6 +2584,10 @@ mod tests {
         stats.worker_at_address("w", "::ffff:192.168.1.5".parse().unwrap());
         stats.worker_at_address("w", b);
         assert_eq!(stats.worker_addresses("w"), [a, b]);
+        // Two names on one device are one address.
+        stats.worker_at_address("v", a);
+        assert_eq!(stats.connected_addresses(), [a, b]);
+        stats.worker_left_address("v", a);
         stats.worker_left_address("w", a);
         assert_eq!(stats.worker_addresses("w"), [a, b]);
         stats.worker_left_address("w", a);
