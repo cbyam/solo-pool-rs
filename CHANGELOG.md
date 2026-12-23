@@ -92,6 +92,9 @@ a new capability bumps the **minor** version, and everything else bumps the
   of kilobytes was exposed. The other two advisories need code paths the
   pool does not have (#204).
 
+### Removed
+- The Powerball comparison on the Block odds card.
+
 ## [1.1.1] - 2026-12-03
 
 Fixes enforce mode leaving miners without a new job until the next block

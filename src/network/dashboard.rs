@@ -811,9 +811,6 @@ section { margin-bottom: 2.4rem; scroll-margin-top: 1.2rem; }
   font-size: 0.78rem; font-variant-numeric: tabular-nums;
 }
 .hero-side .label { margin-bottom: 0.2rem; }
-/* The Powerball line links to the odds explainer in the docs. */
-.hero-side a { color: var(--muted); text-decoration: none; }
-.hero-side a:hover { text-decoration: underline; }
 
 /* ── Round footnote: full-width line under the hero row ── */
 .round-note { flex-basis: 100%; padding-top: 1.1rem; border-top: 1px solid var(--border); display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -1127,7 +1124,6 @@ tr.device-row > td { padding: 0; white-space: normal; }
       <span id="v-prob-daily">Daily: &mdash;</span>
       <span id="v-prob-monthly">Monthly: &mdash;</span>
       <span id="v-prob-yearly" title="Mean time between blocks at this hashrate; the real wait is anything from minutes to many times this">Expected wait: &mdash;</span>
-      <a id="v-prob-powerball" href="https://cbyam.github.io/solo-pool-rs/docs/so-you-want-to-mine.html#what-you-can-expect" target="_blank" rel="noopener" title="Better than Powerball is still a long shot. What these odds mean for a home miner.">vs Powerball: &mdash;</a>
     </div>
 
     <div class="round-note">
@@ -2416,7 +2412,6 @@ function updateProbability(ourHps, netHps) {
     el('v-prob-daily').textContent   = 'Daily: —';
     el('v-prob-monthly').textContent = 'Monthly: —';
     el('v-prob-yearly').textContent  = 'Expected wait: —';
-    el('v-prob-powerball').textContent = 'vs Powerball: —';
     lastExpectedWait = '';
     return;
   }
@@ -2428,12 +2423,6 @@ function updateProbability(ourHps, netHps) {
   // P(at least one block in N blocks) = 1 - (1 - pBlock)^N
   const pDaily   = 1 - Math.pow(1 - pBlock, blocksPerDay);
   const pMonthly = 1 - Math.pow(1 - pBlock, blocksPerMonth);
-  // Powerball jackpot: 1 in 292,201,338 per ticket
-  const pPowerball = 1 / 292201338;
-  const ratio = pDaily / pPowerball;
-  const vsText = ratio >= 1
-    ? (ratio.toFixed(1) + '× better than Powerball (per day vs per draw)')
-    : ((1 / ratio).toFixed(1) + '× worse than Powerball (per day vs per draw)');
 
   // Mean blocks until ours is 1/pBlock, at ~10 minutes each.
   lastExpectedWait = fmtWait(600 / pBlock);
@@ -2441,7 +2430,6 @@ function updateProbability(ourHps, netHps) {
   el('v-prob-daily').textContent   = 'Daily: '   + fmtOdds(pDaily);
   el('v-prob-monthly').textContent = 'Monthly: ' + fmtOdds(pMonthly);
   el('v-prob-yearly').textContent  = 'Expected wait: ' + lastExpectedWait;
-  el('v-prob-powerball').textContent = vsText;
 }
 
 function attachTimeframeSelector() {
