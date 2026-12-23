@@ -215,13 +215,8 @@ hashrate`. The Block odds card on the [dashboard](../README.md#dashboard--metric
 your actual hashrate.
 
 "Expected wait" is an average, not a schedule. Some solo miners find a block
-in their first month. Most never find one. Both outcomes are normal.
-
-The Block odds card also compares your daily chance with a Powerball
-ticket's 1 in 292,201,338. A Bitaxe comes out about 54 times better, at
-roughly 1 in 5.4 million a day. The comparison is tongue-in-cheek. Better
-than Powerball is still a long shot, and solo mining is not a way to get
-rich.
+in their first month. Most never find one. Both outcomes are normal. Solo
+mining is not a way to get rich.
 
 The network also grows. When the difficulty rises, your share of it shrinks,
 so a device's odds fall over its lifetime unless you add more hashrate.
