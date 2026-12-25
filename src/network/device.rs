@@ -239,7 +239,7 @@ fn pool_efficiency<'a>(devices: impl Iterator<Item = Option<&'a DeviceStats>>) -
         }
     }
     let hps = pool.measured_hps + pool.estimated_hps;
-    pool.j_per_th = (hps > 0.0 && pool.power_w > 0.0).then(|| pool.power_w / (hps / 1e12));
+    pool.j_per_th = (hps > 0.0 && pool.power_w > 0.0).then_some(pool.power_w / (hps / 1e12));
     pool
 }
 

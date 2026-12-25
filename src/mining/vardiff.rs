@@ -241,7 +241,7 @@ impl Vardiff {
             .into_iter()
             .filter(|&(t, _)| now.duration_since(t) <= SHARE_RETENTION)
             .collect();
-        merged.extend(self.share_times.drain(..));
+        merged.append(&mut self.share_times);
         self.share_times = merged;
         self.started_at = self.started_at.min(history.started_at);
     }
