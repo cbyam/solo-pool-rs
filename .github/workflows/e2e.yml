@@ -7,12 +7,10 @@ name: E2E block acceptance
 # mined once over Stratum V1 and once over Stratum V2 with Noise, so an SRI
 # crate upgrade is checked end to end on every PR.
 #
-# Runs against Bitcoin Knots, not Core, because that is what the pool is actually
-# deployed against and it is the node whose acceptance decides whether a found
-# block counts. Knots enforces rules Core does not (BIP110/RDTS among them), so a
-# green run against Core would not have told us the block is acceptable to the
-# node that matters. The matrix keeps Core as a second target so a divergence
-# shows up as one job failing rather than as silence.
+# Runs against the Bitcoin Core release the production pool is deployed on,
+# because that node's acceptance decides whether a found block counts. Knots is
+# the second target: the README supports it, and it has policy options Core does
+# not, so a divergence shows up as one job failing rather than as silence.
 on:
   push:
     branches: [main]
@@ -39,24 +37,20 @@ jobs:
         node:
           # The deployed build. Its verdict on a found block is the one that
           # actually decides whether a block counts, so it leads the matrix.
-          # Pinned deliberately: this is the newest Knots build that follows
-          # the majority chain. The RDTS-mandatory 20260508 build used to sit
-          # here as a forward guard for a planned upgrade, but RDTS failed on
-          # mainnet in August 2026 (enforcing nodes split off at height 961,632
-          # and their chain stalled two blocks later), so that upgrade is off
-          # and its entry is gone: the E2E block is coinbase-only, so the job
-          # never exercised RDTS rules, only the acceptance verdict of a build
-          # that will now never be deployed. When Knots ships a release worth
-          # deploying, add it back here as the candidate build.
-          - name: Knots 29.3 (deployed, RDTS opt-in)
+          # Keep it on the version the production node runs, and add a newer
+          # release as its own entry before upgrading that node.
+          - name: Core 32.1 (deployed)
+            url: https://bitcoincore.org/bin/bitcoin-core-32.1/bitcoin-32.1-x86_64-linux-gnu.tar.gz
+            dir: bitcoin-32.1
+          # Production ran this build until 2026-11-29. It stays for Knots users
+          # and because the policy differential test below needs a Knots node.
+          # Pinned deliberately: it is the newest Knots build that follows the
+          # majority chain. 20260508 and later enforce RDTS, which failed on
+          # mainnet in August 2026, and 29.4.2 and later left the chain again
+          # over a coinbase maturity rule.
+          - name: Knots 29.3
             url: https://bitcoinknots.org/files/29.x/29.3.knots20260507/bitcoin-29.3.knots20260507-x86_64-linux-gnu.tar.gz
             dir: bitcoin-29.3.knots20260507
-          # A current Core, as a cross-implementation sanity check. Not the
-          # deployment target, so it tracks the latest release rather than being
-          # pinned to whatever was current when this was written.
-          - name: Core 31.1
-            url: https://bitcoincore.org/bin/bitcoin-core-31.1/bitcoin-31.1-x86_64-linux-gnu.tar.gz
-            dir: bitcoin-31.1
     steps:
       - uses: actions/checkout@v7
 

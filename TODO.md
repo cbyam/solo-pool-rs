@@ -175,11 +175,6 @@ promise, so the shape gets its own review before it ships.
 
 ### Upkeep
 
-- [ ] **Add Core 32.x to the E2E node matrix.** The production pool has run on
-  Core 32.1 since 2026-11-29, but `e2e.yml` tests Knots 29.3 (still labelled
-  deployed) and Core 31.1. The refused deltas fixed in 1.1.1 came from Core
-  32.1. All four tests pass on it when run by hand (2026-12-21). Relabel Knots
-  29.3, which stays for the policy differential test.
 - [ ] Resubmit to the official Umbrel store when submissions reopen
   (getumbrel/umbrel-apps#6064 was closed unmerged on 2026-12-08). The
   community store is the Umbrel channel until then.
