@@ -36,7 +36,7 @@ RUN touch src/main.rs src/lib.rs crates/tx-datacarrier-policy/src/lib.rs \
     && strip target/release/solo-pool-rs
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # Runtime shared lib the binary links: libsqlite3 (rusqlite stats DB).
 # Without it the dynamic linker fails before main().
